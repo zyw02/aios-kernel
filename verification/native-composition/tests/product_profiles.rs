@@ -6,62 +6,19 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitEvent, ComponentBatch, ComponentSelection, EventBatch, Kernel, KernelBuilder,
-    Manifest, PrepareError, ScopeChange, ScopeLimits, Service, ServiceHandle, ServiceKey,
-    ServiceReference, UnregisterError,
+    CallError, CommitEvent, ComponentBatch, ComponentSelection, EventBatch, PrepareError,
+    ScopeChange, ScopeLimits, Service, ServiceKey, UnregisterError,
 };
-use composition_contracts::{ReadText, Report, TextSource};
+use composition_contracts::{Report, TextSource};
 use composition_expanded_source as expanded_source;
 use composition_formatter as formatter;
-
-const LOCAL_SOURCE: &str = "local-source";
-
-struct LocalText(String);
-
-impl ReadText for LocalText {
-    fn text(&self) -> &str {
-        &self.0
-    }
-}
-
-fn render(handle: &ServiceHandle<Report>) -> Result<String, CallError> {
-    handle.call(|report, context| report.render(context))?
-}
-
-fn kernel_with_local_source() -> Kernel {
-    let mut builder = KernelBuilder::new();
-    builder
-        .register_configured(
-            Manifest::new(LOCAL_SOURCE).provides_named::<TextSource>("primary", 1),
-            |context, text: &String| {
-                context.publish_named::<TextSource>("primary", Box::new(LocalText(text.clone())))
-            },
-        )
-        .unwrap();
-    let kernel = builder.build();
-    let mut components = ComponentBatch::new();
-    formatter::register(&mut components).unwrap();
-    kernel.register_components(components).unwrap();
-    kernel
-}
-
-fn formatter_route(kernel: &Kernel, target: &str) -> ComponentSelection<'static> {
-    ComponentSelection::new(formatter::ID)
-        .bind_dependency_by_name(
-            &kernel.catalog(),
-            ServiceReference {
-                interface: "composition.text-source",
-                major: 1,
-                name: Some("primary"),
-            },
-            Some(target),
-        )
-        .unwrap()
-}
+use native_composition_check::{
+    LOCAL_SOURCE, compact_limits, formatter_route, reference_kernel, render,
+};
 
 #[test]
 fn independent_packages_recompose_one_product_while_another_keeps_serving() {
-    let kernel = kernel_with_local_source();
+    let kernel = reference_kernel().unwrap();
     kernel
         .open_scope(
             "compact",
@@ -99,7 +56,7 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
     kernel.register_components(extension).unwrap();
     let formatter = {
         let name_from_product_config = String::from("expanded");
-        formatter_route(&kernel, &name_from_product_config)
+        formatter_route(&kernel, &name_from_product_config).unwrap()
     };
 
     let invalid = [
@@ -214,13 +171,8 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
         }
     }
 
-    let kernel = kernel_with_local_source();
-    let compact_limits = ScopeLimits {
-        component_instances: NonZeroUsize::new(2),
-        concurrent_calls: Some(NonZeroUsize::MIN),
-        preparations: NonZeroUsize::MIN,
-        ..ScopeLimits::default()
-    };
+    let kernel = reference_kernel().unwrap();
+    let compact_limits = compact_limits();
     kernel.open_scope("compact", compact_limits).unwrap();
     kernel
         .open_scope("standard", ScopeLimits::default())
@@ -238,7 +190,7 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
     ];
     let standard = [
         ComponentSelection::configured(expanded_source::ID, String::from("standard")),
-        formatter_route(&kernel, expanded_source::NAME),
+        formatter_route(&kernel, expanded_source::NAME).unwrap(),
     ];
     let spare_selection =
         ComponentSelection::configured(expanded_source::ID, String::from("enhanced spare"));
@@ -317,7 +269,7 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
     kernel.register_components(extension).unwrap();
     let desired = [
         spare_selection,
-        formatter_route(&kernel, expanded_source::RECOVERY_NAME),
+        formatter_route(&kernel, expanded_source::RECOVERY_NAME).unwrap(),
         ComponentSelection::configured(
             expanded_source::RECOVERY_ID,
             String::from("enhanced recovered"),

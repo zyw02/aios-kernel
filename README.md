@@ -13,3 +13,17 @@ AIOS 的纯 Rust 组件运行时。它支持运行中登记组件、解析依赖
 CI 在 Linux x64 和 arm64 上执行格式检查、Clippy、Rust 测试和两个原生配置的运行验证。两份示例使用同一份 Rust 内核和服务接口，启动时传入类型化配置。完整示例额外编入一个服务实现并在线切换。TLA+ 状态模型由独立的 CI 任务检查。
 
 [跨包装配验收](verification/native-composition/tests/product_profiles.rs) 让标准版、增强版和精简版的参考配置在同一个内核中运行。组件以独立 Rust 包提供，宿主运行时登记并装配。测试验证正常切换期间旧调用能完成，以及增强版故障撤回、等待异步替代组件、提交和卸载期间，另两版持续提供原有服务。
+
+## 在 Linux 设备复测
+
+成功的 CI 运行提供 `aios-reference-x86_64` 和 `aios-reference-aarch64` 下载，保留 14 天。每个压缩包包含三份静态链接的参考程序、源码提交号、文件校验值和 Linux 复测脚本。解压到独立目录后运行相应程序。
+
+```sh
+sha256sum --check SHA256SUMS
+./compact
+./standard
+./enhanced
+python3 profile_sample.py --reference-profiles .
+```
+
+CI 对解压后的同一批文件运行上述资源测试。精简参考程序的文件大小和启动到就绪期间的峰值 RSS 必须各低于 10 MB，每项的上限为 10,000,000 字节。目标设备复测需要 Python 3 及可读取进程内存的 Linux `/proc`。实际产品仍需用自己的组件和设备验收。

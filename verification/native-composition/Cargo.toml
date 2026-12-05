@@ -18,8 +18,15 @@ composition-contracts = { path = "contracts" }
 composition-formatter = { path = "formatter" }
 composition-expanded-source = { path = "expanded-source" }
 
-[dev-dependencies]
+[features]
+standard = ["dep:composition-expanded-source"]
+enhanced = ["standard"]
+
+[dependencies]
 aios-kernel.workspace = true
 composition-contracts.workspace = true
 composition-formatter.workspace = true
+composition-expanded-source = { workspace = true, optional = true }
+
+[dev-dependencies]
 composition-expanded-source.workspace = true

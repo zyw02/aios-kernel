@@ -15,7 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
@@ -35,19 +39,62 @@ jobs:
       - name: Compose independently packaged native components
         run: |
           cargo +1.98.1 fmt --all --manifest-path verification/native-composition/Cargo.toml --check
-          cargo +1.98.1 clippy --locked --manifest-path verification/native-composition/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo +1.98.1 clippy --locked --manifest-path verification/native-composition/Cargo.toml --workspace --all-targets --all-features -- -D warnings
           cargo +1.98.1 test --locked --manifest-path verification/native-composition/Cargo.toml --workspace
       - name: Run both native profiles
         run: |
           cargo +1.98.1 run --locked --example native_profiles
           cargo +1.98.1 run --locked --example native_profiles --features example-expanded
-      - name: Measure example binaries on the hosted runner
+      - name: Package and measure native reference profiles
         shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUSTFLAGS: -C linker=rust-lld -C target-feature=+crt-static -C strip=symbols
         run: |
-          cargo +1.98.1 build --locked --release --example native_profiles
-          cp target/release/examples/native_profiles "$RUNNER_TEMP/lean-profile"
-          cargo +1.98.1 build --locked --release --example native_profiles --features example-expanded
-          python3 verification/profile_sample.py "$RUNNER_TEMP/lean-profile" target/release/examples/native_profiles | tee -a "$GITHUB_STEP_SUMMARY"
+          target="$ARCH-unknown-linux-musl"
+          rustup target add --toolchain 1.98.1 "$target"
+          build="$RUNNER_TEMP/reference-build"
+          bundle="$RUNNER_TEMP/reference-bundle"
+          archive="$RUNNER_TEMP/aios-reference-$ARCH.tar.gz"
+          mkdir -p "$bundle"
+          for profile in compact standard enhanced; do
+            features=()
+            if [[ "$profile" != compact ]]; then
+              features=(--features "$profile")
+            fi
+            cargo +1.98.1 build --locked --release --target "$target" --target-dir "$build" \
+              --manifest-path verification/native-composition/Cargo.toml \
+              --bin native-composition-check "${features[@]}"
+            install -m 755 "$build/$target/release/native-composition-check" "$bundle/$profile"
+            elf=$(readelf -ldW "$bundle/$profile")
+            if [[ "$elf" == *INTERP* || "$elf" == *NEEDED* ]]; then
+              echo "$profile has a dynamic loader or library dependency" >&2
+              exit 1
+            fi
+          done
+          cp verification/profile_sample.py "$bundle/"
+          printf '%s\n' "$GITHUB_SHA" > "$bundle/REVISION"
+          (
+            cd "$bundle"
+            sha256sum compact standard enhanced profile_sample.py REVISION > SHA256SUMS
+          )
+          tar -czf "$archive" -C "$bundle" .
+          unpacked="$RUNNER_TEMP/reference-unpacked"
+          mkdir -p "$unpacked"
+          tar -xzf "$archive" -C "$unpacked"
+          (
+            cd "$unpacked"
+            sha256sum --check SHA256SUMS
+            python3 profile_sample.py --reference-profiles . | tee -a "$GITHUB_STEP_SUMMARY"
+          )
+      - name: Upload native reference bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aios-reference-${{ matrix.arch }}
+          path: ${{ runner.temp }}/aios-reference-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - name: Measure managed task scheduling on the hosted runner
         shell: bash
         run: |
