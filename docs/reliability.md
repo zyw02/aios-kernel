@@ -50,7 +50,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K35 | 宿主批准的装配影响与实际启动不一致，或目标状态变化后仍使用旧预览 | 预览与准备共用同一套留用规则。准备时复核作用域身份和修订、目标组件登记和可用性变化记录 | `previews_match_instance_changes_without_starting_or_reserving_components`、`previews_detect_selected_availability_and_factory_changes_without_a_new_revision` |
 | K36 | 外部装配配置中的同名服务接到错误接口，或配置文本释放后依赖地址失效 | 通过已登记依赖的接口、主版本和角色解析地址。规划再次校验实际选择的提供者和最低次版本。计划只保存清单声明的地址 | `borrowed_route_names_are_checked_against_registered_contracts`、`runtime_configured_names_produce_the_same_bindings_as_typed_selections` |
 | K37 | 多主题消息历史累计占用作用域内存，或者跨主题淘汰使订阅者漏报丢失 | 限定作用域内历史总条数和可选载荷额度，超限时淘汰最旧消息。单条超限在更改历史之前拒绝。保留主题最后淘汰的序号，使订阅者被唤醒后仍能读到丢失标记。载荷析构在状态锁外执行 | TLA+ `MessageRetention`，以及跨主题淘汰、超限拒绝和锁外析构的 Rust 测试 |
-| K38 | 多个作用域各自符合任务上限却累计超出设备容量，或仅发出取消信号就过早释放额度 | 各作用域共享可配置的内核任务额度。任务票据持有额度，直到候选放弃或任务及其资源持有结束 | `kernel_task_budget_spans_scopes_preparation_and_retirement`、`startup_failure_returns_already_reserved_tasks_to_the_scope` |
+| K38 | 多个作用域各自符合任务上限却累计超出设备容量，或仅发出取消信号就过早释放额度 | 各作用域共享可配置的内核任务额度。任务票据持有额度，直到候选放弃或任务及其资源持有结束 | TLA+ `TaskActivation`，以及 `kernel_task_budget_spans_scopes_preparation_and_retirement`、`startup_failure_returns_already_reserved_tasks_to_the_scope` |
 
 ## 形式化检查及范围
 
@@ -70,7 +70,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/ComponentRegistry.tla` 检查两个组件、两个装配位置和最多三次批量登记。登记、规划、准备、发布、退役及撤销可以交错。TLC 检查已准备、已发布和退役中的装配始终持有正确的登记身份。待提交的可用性报告和批次契约校验由 Rust 测试覆盖。
 
-`verification/TaskActivation.tla` 含三个候选、两个任务名额，以及最多两次修订变更。模型将发布、发出启动信号和任务准入分开，检查候选共用额度、任务只在所属实例生效后进入运行，以及任务退出前组件不能回收。模型还检查一个实例的回收独立于其他候选持有的任务名额。GitHub Actions 使用 `verification/check.sh` 执行九个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/TaskActivation.tla` 含两个作用域的五个候选，每个作用域至多变更两次修订。每个作用域有两个任务名额，内核合计有三个。模型将发布、发出启动信号和任务准入分开，检查各作用域共享内核额度、提交和撤回只影响本作用域、任务只随所属实例生效、任务退出前组件不能回收。模型还检查一个实例的回收独立于其他候选持有的任务名额。GitHub Actions 使用 `verification/check.sh` 执行九个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 
