@@ -1,7 +1,7 @@
 ----------------------------- MODULE Assembly -----------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Clients, Candidates, MaxRevision, NoticeCapacity
+CONSTANTS Clients, Candidates, MaxRevision, NoticeCapacity, RetirementLimit
 
 VARIABLES active, candidates, handles, calls, tasks, retiring, cleaned, notices, commitBases
 
@@ -33,7 +33,8 @@ Ready(candidate) ==
 
 Reject(candidate) ==
     /\ (candidates[candidate].phase = "preparing"
-        \/ (candidates[candidate].phase = "ready" /\ candidates[candidate].base # active))
+        \/ (candidates[candidate].phase = "ready"
+            /\ (candidates[candidate].base # active \/ Cardinality(retiring) = RetirementLimit)))
     /\ candidates' = [candidates EXCEPT ![candidate] = Idle]
     /\ UNCHANGED <<active, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
 
@@ -41,6 +42,7 @@ Commit(candidate) ==
     /\ candidates[candidate].phase = "ready"
     /\ candidates[candidate].base = active
     /\ active < MaxRevision
+    /\ Cardinality(retiring) < RetirementLimit
     /\ active' = active + 1
     /\ candidates' = [candidates EXCEPT ![candidate] = Idle]
     /\ retiring' = IF active = 0 THEN retiring ELSE retiring \cup {active}
@@ -111,6 +113,8 @@ CurrentBaseOnly ==
 
 NoReapWhileBusy ==
     \A client \in Clients : calls[client] \notin cleaned /\ tasks[client] \notin cleaned
+
+RetirementIsBounded == Cardinality(retiring) <= RetirementLimit
 
 NoticesFollowCommit ==
     /\ Len(notices) = (IF active < NoticeCapacity THEN active ELSE NoticeCapacity)

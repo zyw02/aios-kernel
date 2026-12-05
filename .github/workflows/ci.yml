@@ -11,7 +11,12 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: Rust checks (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -31,6 +36,12 @@ jobs:
         run: |
           cargo +1.98.1 run --locked --example native_profiles
           cargo +1.98.1 run --locked --example native_profiles --features example-expanded
+      - name: Measure example binaries on the hosted runner
+        run: |
+          cargo +1.98.1 build --locked --release --example native_profiles
+          cp target/release/examples/native_profiles "$RUNNER_TEMP/lean-profile"
+          cargo +1.98.1 build --locked --release --example native_profiles --features example-expanded
+          python3 verification/profile_sample.py "$RUNNER_TEMP/lean-profile" target/release/examples/native_profiles | tee -a "$GITHUB_STEP_SUMMARY"
 
   model:
     runs-on: ubuntu-latest

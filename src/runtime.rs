@@ -20,6 +20,7 @@ pub struct KernelBuilder {
     startup: BTreeMap<&'static str, Start>,
     event_capacity: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
+    retirement_limit: Option<NonZeroUsize>,
 }
 
 impl KernelBuilder {
@@ -50,6 +51,12 @@ impl KernelBuilder {
         self
     }
 
+    /// Maximum number of assemblies waiting for cleanup per scope. Defaults to 8.
+    pub fn retirement_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.retirement_limit = Some(limit);
+        self
+    }
+
     pub fn build(self) -> Kernel {
         Kernel {
             catalog: self.catalog,
@@ -57,6 +64,7 @@ impl KernelBuilder {
             identity: Arc::new(()),
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
+            retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
             state: Mutex::new(State::default()),
         }
     }
@@ -69,6 +77,7 @@ pub struct Kernel {
     identity: Arc<()>,
     event_capacity: usize,
     task_limit: usize,
+    retirement_limit: usize,
     state: Mutex<State>,
 }
 
@@ -231,6 +240,17 @@ impl Kernel {
             });
         }
         if let Some(previous) = state.active.get(&generation.scope) {
+            let pending = state
+                .retired
+                .iter()
+                .filter(|retired| retired.scope == generation.scope)
+                .count();
+            if pending >= self.retirement_limit {
+                return Err(CommitError::RetirementBacklog {
+                    pending,
+                    limit: self.retirement_limit,
+                });
+            }
             previous.gate.close();
         }
         let scope = generation.scope.clone();
@@ -714,6 +734,7 @@ impl Error for PrepareError {
 pub enum CommitError {
     ForeignKernel,
     Stale { expected: u64, current: u64 },
+    RetirementBacklog { pending: usize, limit: usize },
 }
 
 impl fmt::Display for CommitError {
@@ -723,6 +744,10 @@ impl fmt::Display for CommitError {
             Self::Stale { expected, current } => write!(
                 f,
                 "expected revision {expected}, but the active revision is {current}"
+            ),
+            Self::RetirementBacklog { pending, limit } => write!(
+                f,
+                "scope has {pending} retired assemblies waiting for cleanup (limit {limit})"
             ),
         }
     }

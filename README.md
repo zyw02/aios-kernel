@@ -6,13 +6,8 @@ AIOS 的纯 Rust 组件运行时。它解析组件依赖，在运行中装配、
 
 [微内核可靠性方案与失效分析](docs/reliability.md)
 
-## 本地验证
+## GitHub Actions 验证
 
-```sh
-cargo test --locked
-cargo run --locked --example native_profiles
-cargo run --locked --example native_profiles --features example-expanded
-sh verification/check.sh
-```
+[查看 Rust CI](https://github.com/zyw02/aios-kernel/actions/workflows/ci.yml)
 
-两个示例构建使用同一份 Rust 内核和服务接口。完整示例额外编入一个服务实现并在线切换。状态模型需要 Java，构建 Rust 内核只需要 Rust 工具链。
+CI 在 Linux x64 和 arm64 上执行格式检查、Clippy、Rust 测试和两个原生配置的运行验证。两个配置使用同一份 Rust 内核和服务接口。完整示例额外编入一个服务实现并在线切换。TLA+ 状态模型由独立的 CI 任务检查。

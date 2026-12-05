@@ -368,3 +368,40 @@ fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_fini
     assert_eq!(failure.reason, "task failure");
     assert_eq!(*log.lock().unwrap(), ["cleaned"]);
 }
+
+#[test]
+fn retirement_backlog_blocks_only_changes_in_the_affected_scope() {
+    let mut builder = KernelBuilder::new();
+    builder.retirement_limit(std::num::NonZeroUsize::MIN);
+    register_store(&mut builder, "old", "old");
+    register_store(&mut builder, "current", "current");
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("main", &["old"]).unwrap())
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("main", &["current"]).unwrap())
+        .unwrap();
+    let current = kernel.service::<Store>("main").unwrap();
+
+    let next = kernel.prepare("main", &["old"]).unwrap();
+    assert_eq!(
+        kernel.commit(next),
+        Err(CommitError::RetirementBacklog {
+            pending: 1,
+            limit: 1
+        })
+    );
+    assert_eq!(kernel.status("main").revision, 2);
+    assert_eq!(current.call(|value, _| value.clone()), Ok("current".into()));
+    assert_eq!(
+        kernel.commit(kernel.prepare("other", &["old"]).unwrap()),
+        Ok(1)
+    );
+
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["old"]).unwrap()),
+        Ok(3)
+    );
+}
