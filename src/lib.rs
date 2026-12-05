@@ -12,8 +12,9 @@ pub use assembly::{
 };
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError};
 pub use runtime::{
-    CleanupFailure, CommitError, Kernel, KernelBuilder, PrepareError, Prepared, ReapReport,
-    ReconcileError, ReconcileReport, RetiredAssembly, ScopeStatus,
+    CleanupFailure, CommitError, Kernel, KernelBuilder, PendingRetirement, PrepareError, Prepared,
+    ReapReport, ReconcileError, ReconcileReport, RetiredAssembly, ScopeStatus, TaskCancellation,
+    TaskFailure, TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, ServiceHandle, StartContext, StartResult,

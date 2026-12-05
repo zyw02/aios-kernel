@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use crate::runtime::Generation;
-use crate::{Manifest, Service, ServiceId};
+use crate::{Manifest, Service, ServiceId, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
 pub type StartResult = Result<(), ComponentError>;
@@ -86,6 +86,7 @@ impl StartContext<'_> {
         CallContext {
             owner: &self.component.manifest,
             bindings: self.bindings,
+            generation: None,
         }
     }
 }
@@ -94,6 +95,7 @@ impl StartContext<'_> {
 pub struct CallContext<'a> {
     pub(crate) owner: &'a Manifest,
     pub(crate) bindings: &'a Bindings,
+    pub(crate) generation: Option<&'a Arc<Generation>>,
 }
 
 impl CallContext<'_> {
@@ -113,7 +115,18 @@ impl CallContext<'_> {
                 service: S::ID,
             });
         }
-        invoke::<S, R>(self.bindings, run)
+        invoke::<S, R>(self.bindings, self.generation, run)
+    }
+
+    /// Run owned background work under the calling component. Tasks are admitted
+    /// only while its committed assembly accepts new work.
+    pub fn spawn_task(
+        &self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        let generation = self.generation.ok_or(CallError::TaskOutsideCall)?;
+        generation.spawn_task(self.owner.id, name, task)
     }
 }
 
@@ -146,12 +159,13 @@ impl<S: Service> ServiceHandle<S> {
     ) -> Result<R, CallError> {
         let generation = self.generation.upgrade().ok_or(CallError::Retired)?;
         let _admission = generation.admit()?;
-        invoke::<S, R>(&generation.bindings, run)
+        invoke::<S, R>(&generation.bindings, Some(&generation), run)
     }
 }
 
 fn invoke<S: Service, R>(
     bindings: &Bindings,
+    generation: Option<&Arc<Generation>>,
     run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
 ) -> Result<R, CallError> {
     let binding = bindings
@@ -170,6 +184,7 @@ fn invoke<S: Service, R>(
         CallContext {
             owner: &binding.owner,
             bindings,
+            generation,
         },
     ))
 }
@@ -183,6 +198,9 @@ pub enum CallError {
         component: &'static str,
         service: ServiceId,
     },
+    TaskOutsideCall,
+    TaskLimit(usize),
+    TaskStart(String),
 }
 
 impl fmt::Display for CallError {
@@ -194,6 +212,14 @@ impl fmt::Display for CallError {
             Self::UndeclaredDependency { component, service } => {
                 write!(f, "{component} did not declare dependency {service}")
             }
+            Self::TaskOutsideCall => {
+                f.write_str("background work requires a committed service call")
+            }
+            Self::TaskLimit(limit) => write!(
+                f,
+                "the assembly reached its background task limit of {limit}"
+            ),
+            Self::TaskStart(reason) => write!(f, "failed to start background work: {reason}"),
         }
     }
 }

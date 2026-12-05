@@ -301,3 +301,70 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
         Ok(17)
     );
 }
+
+#[test]
+fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_finish() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let observed = log.clone();
+    let mut builder = KernelBuilder::new();
+    builder.task_limit(std::num::NonZeroUsize::MIN);
+    builder
+        .register(Manifest::new("work").provides::<View>(0), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("cleaned");
+                Ok(())
+            });
+            ctx.publish::<View>(Box::new(17))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["work"]).unwrap())
+        .unwrap();
+    let (started, ready) = mpsc::channel();
+    let (cancelled, observe_cancel) = mpsc::channel();
+    let (done, finish) = mpsc::channel();
+    kernel
+        .service::<View>("scope")
+        .unwrap()
+        .call(|_, ctx| {
+            ctx.spawn_task("cooperative", move |signal| {
+                started.send(())?;
+                assert!(signal.wait(Duration::from_secs(2)));
+                cancelled.send(())?;
+                finish.recv_timeout(Duration::from_secs(2))?;
+                Err("task failure".into())
+            })
+        })
+        .unwrap()
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|_, ctx| { ctx.spawn_task("over budget", |_| Ok(())) })
+            .unwrap(),
+        Err(CallError::TaskLimit(1))
+    );
+    kernel
+        .commit(kernel.prepare("scope", &[]).unwrap())
+        .unwrap();
+    observe_cancel.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(log.lock().unwrap().is_empty());
+
+    let pending = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(pending.pending, 1);
+    assert_eq!(pending.pending_retirements[0].active_calls, 0);
+    assert_eq!(pending.pending_retirements[0].tasks[0].component, "work");
+    assert_eq!(pending.pending_retirements[0].tasks[0].name, "cooperative");
+    done.send(()).unwrap();
+
+    let cleaned = kernel.collect_retired(Duration::from_secs(2));
+    assert_eq!(cleaned.pending, 0);
+    let failure = &cleaned.cleaned[0].task_failures[0];
+    assert_eq!(failure.task.name, "cooperative");
+    assert_eq!(failure.reason, "task failure");
+    assert_eq!(*log.lock().unwrap(), ["cleaned"]);
+}

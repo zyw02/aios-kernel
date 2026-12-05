@@ -19,6 +19,7 @@ pub struct KernelBuilder {
     catalog: Catalog,
     startup: BTreeMap<&'static str, Start>,
     event_capacity: Option<NonZeroUsize>,
+    task_limit: Option<NonZeroUsize>,
 }
 
 impl KernelBuilder {
@@ -43,12 +44,19 @@ impl KernelBuilder {
         self
     }
 
+    /// Maximum number of live background tasks per assembly. Defaults to 64.
+    pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.task_limit = Some(limit);
+        self
+    }
+
     pub fn build(self) -> Kernel {
         Kernel {
             catalog: self.catalog,
             startup: self.startup,
             identity: Arc::new(()),
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
+            task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             state: Mutex::new(State::default()),
         }
     }
@@ -60,6 +68,7 @@ pub struct Kernel {
     startup: BTreeMap<&'static str, Start>,
     identity: Arc<()>,
     event_capacity: usize,
+    task_limit: usize,
     state: Mutex<State>,
 }
 
@@ -185,7 +194,7 @@ impl Kernel {
                 plan,
                 bindings,
                 started: Mutex::new(Some(started)),
-                gate: Gate::default(),
+                gate: Gate::new(self.task_limit),
             }),
         })
     }
@@ -311,10 +320,13 @@ impl Kernel {
                 .wait_for_idle(budget.saturating_sub(start.elapsed()))
                 && let Some(failures) = generation.finish()
             {
+                let (task_failures, omitted_task_failures) = generation.gate.take_task_failures();
                 cleaned.push(RetiredAssembly {
                     scope: generation.scope.clone(),
                     revision: generation.revision,
                     failures,
+                    task_failures,
+                    omitted_task_failures,
                 });
                 self.state
                     .lock()
@@ -323,8 +335,27 @@ impl Kernel {
                     .retain(|candidate| !Arc::ptr_eq(candidate, generation));
             }
         }
-        let pending = self.state.lock().expect("kernel state").retired.len();
-        ReapReport { cleaned, pending }
+        let pending_retirements: Vec<_> = self
+            .state
+            .lock()
+            .expect("kernel state")
+            .retired
+            .iter()
+            .map(|generation| {
+                let activity = generation.gate.state.lock().expect("call gate");
+                PendingRetirement {
+                    scope: generation.scope.clone(),
+                    revision: generation.revision,
+                    active_calls: activity.calls,
+                    tasks: activity.tasks.values().cloned().collect(),
+                }
+            })
+            .collect();
+        ReapReport {
+            cleaned,
+            pending: pending_retirements.len(),
+            pending_retirements,
+        }
     }
 }
 
@@ -359,6 +390,46 @@ impl Generation {
         self.gate.admit()
     }
 
+    pub(crate) fn spawn_task(
+        self: &Arc<Self>,
+        component: &'static str,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        let id = {
+            let mut state = self.gate.state.lock().expect("call gate");
+            if state.closed {
+                return Err(CallError::Retired);
+            }
+            if state.tasks.len() == self.gate.task_limit {
+                return Err(CallError::TaskLimit(self.gate.task_limit));
+            }
+            let id = state
+                .next_task
+                .checked_add(1)
+                .ok_or_else(|| CallError::TaskStart("task identifiers exhausted".into()))?;
+            state.next_task = id;
+            state.tasks.insert(
+                id,
+                TaskInfo {
+                    id,
+                    component,
+                    name: name.to_owned(),
+                },
+            );
+            id
+        };
+        let lease = TaskLease {
+            generation: self.clone(),
+            id,
+            failure: None,
+        };
+        std::thread::Builder::new()
+            .spawn(move || lease.run(task))
+            .map_err(|error| CallError::TaskStart(error.to_string()))?;
+        Ok(())
+    }
+
     fn finish(&self) -> Option<Vec<CleanupFailure>> {
         let started = self.started.lock().expect("started components").take()?;
         Some(stop(&self.bindings, started))
@@ -385,6 +456,7 @@ fn stop(bindings: &Bindings, started: Vec<Started>) -> Vec<CleanupFailure> {
                 cleanup(CallContext {
                     owner: &manifest,
                     bindings,
+                    generation: None,
                 })
             }) {
                 failures.push(CleanupFailure {
@@ -424,19 +496,37 @@ fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
     }
 }
 
-#[derive(Default)]
 struct Gate {
     state: Mutex<Activity>,
     idle: Condvar,
+    task_limit: usize,
 }
 
 #[derive(Default)]
 struct Activity {
     closed: bool,
     calls: usize,
+    next_task: u64,
+    tasks: BTreeMap<u64, TaskInfo>,
+    task_failures: VecDeque<TaskFailure>,
+    omitted_task_failures: usize,
+}
+
+impl Activity {
+    fn busy(&self) -> bool {
+        self.calls != 0 || !self.tasks.is_empty()
+    }
 }
 
 impl Gate {
+    fn new(task_limit: usize) -> Self {
+        Self {
+            state: Mutex::new(Activity::default()),
+            idle: Condvar::new(),
+            task_limit,
+        }
+    }
+
     fn admit(&self) -> Result<Admission<'_>, CallError> {
         let mut state = self.state.lock().expect("call gate");
         if state.closed {
@@ -448,15 +538,24 @@ impl Gate {
 
     fn close(&self) {
         self.state.lock().expect("call gate").closed = true;
+        self.idle.notify_all();
     }
 
     fn wait_for_idle(&self, budget: Duration) -> bool {
         let state = self.state.lock().expect("call gate");
         let (state, _) = self
             .idle
-            .wait_timeout_while(state, budget, |state| state.calls != 0)
+            .wait_timeout_while(state, budget, |state| state.busy())
             .expect("call gate");
-        state.calls == 0
+        !state.busy()
+    }
+
+    fn take_task_failures(&self) -> (Vec<TaskFailure>, usize) {
+        let mut state = self.state.lock().expect("call gate");
+        (
+            state.task_failures.drain(..).collect(),
+            state.omitted_task_failures,
+        )
     }
 }
 
@@ -466,9 +565,59 @@ impl Drop for Admission<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().expect("call gate");
         state.calls -= 1;
-        if state.calls == 0 {
+        if !state.busy() {
             self.0.idle.notify_all();
         }
+    }
+}
+
+struct TaskLease {
+    generation: Arc<Generation>,
+    id: u64,
+    failure: Option<String>,
+}
+
+impl TaskLease {
+    fn run(mut self, task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult) {
+        self.failure = run_component(|| task(TaskCancellation(&self.generation.gate))).err();
+    }
+}
+
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        let gate = &self.generation.gate;
+        let mut state = gate.state.lock().expect("call gate");
+        let task = state.tasks.remove(&self.id).expect("registered task");
+        if let Some(reason) = self.failure.take() {
+            if state.task_failures.len() == gate.task_limit {
+                state.task_failures.pop_front();
+                state.omitted_task_failures = state.omitted_task_failures.saturating_add(1);
+            }
+            state.task_failures.push_back(TaskFailure { task, reason });
+        }
+        if !state.busy() {
+            gate.idle.notify_all();
+        }
+    }
+}
+
+/// A signal for cooperative cancellation when the owning assembly retires.
+pub struct TaskCancellation<'a>(&'a Gate);
+
+impl TaskCancellation<'_> {
+    pub fn is_cancelled(&self) -> bool {
+        self.0.state.lock().expect("call gate").closed
+    }
+
+    /// Return whether cancellation was requested before the waiting budget expired.
+    pub fn wait(&self, budget: Duration) -> bool {
+        let state = self.0.state.lock().expect("call gate");
+        let (state, _) = self
+            .0
+            .idle
+            .wait_timeout_while(state, budget, |state| !state.closed)
+            .expect("call gate");
+        state.closed
     }
 }
 
@@ -489,12 +638,36 @@ pub struct RetiredAssembly {
     pub scope: String,
     pub revision: u64,
     pub failures: Vec<CleanupFailure>,
+    pub task_failures: Vec<TaskFailure>,
+    pub omitted_task_failures: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ReapReport {
     pub cleaned: Vec<RetiredAssembly>,
     pub pending: usize,
+    pub pending_retirements: Vec<PendingRetirement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskInfo {
+    pub id: u64,
+    pub component: &'static str,
+    pub name: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct TaskFailure {
+    pub task: TaskInfo,
+    pub reason: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct PendingRetirement {
+    pub scope: String,
+    pub revision: u64,
+    pub active_calls: usize,
+    pub tasks: Vec<TaskInfo>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
