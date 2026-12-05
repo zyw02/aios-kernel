@@ -44,6 +44,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K29 | 可选服务失效造成可降级组件停摆，或降级后仍绑定失效提供者 | 只沿必须依赖传播撤回。已进入的服务调用在访问可选依赖时继续检查可用性。重组按最新的实际依赖重建 | `optional_imports_allow_absence_and_check_selected_provider_versions`、`losing_an_optional_provider_preserves_admission_and_rebuilds_changed_bindings` |
 | K30 | 提供者集合未变但依赖绑定已互换，导致错误复用消费者，或可选目标失效后接入未经选择的服务 | 规划时校验声明的依赖和实际地址，按消费者比较绑定。调用与清理读取接纳时所在修订的绑定。可选目标失效后保留已配置的地址 | `swapping_dependency_routes_rebuilds_consumers_and_preserves_admitted_views`、`optional_dependency_routes_keep_their_targets_after_provider_loss` |
 | K31 | 未发布候选的任务提早执行，准备失败后占满额度，或同修订候选的任务阻塞现行实例回收 | 准备期间占用同一作用域额度，线程等待提交结果。撤销候选时先结束等待线程。每次准备分配独立的任务归属身份 | TLA+ `TaskActivation`，以及 `an_activation_subscriber_receives_messages_and_wakes_when_withdrawn`、`startup_failure_returns_already_reserved_tasks_to_the_scope`、`parallel_candidates_share_task_budget_without_sharing_ownership` |
+| K32 | 事件在读空和登记等待之间发生而导致漏唤醒，或取消等待后额度未归还 | 检查并登记在同一状态锁内完成。按等待身份撤销登记，按主题和实例权限选择唤醒对象。宿主唤醒回调在状态锁之外执行 | `async_topic_wait_preserves_lag_and_releases_its_registration_on_cancellation`、`async_event_waits_wake_for_commits_withdrawal_and_scope_close` |
 
 ## 形式化检查及范围
 

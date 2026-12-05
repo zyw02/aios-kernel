@@ -2,11 +2,13 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::future::poll_fn;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use crate::runtime::{State, run_component};
+use crate::runtime::{Scope, State, run_component};
 use crate::task::TaskOwner;
 use crate::{EventBatch, Manifest};
 
@@ -67,6 +69,7 @@ impl ComponentEvents {
         self.allow::<T>(&self.manifest.emits)?;
         let state = self.state()?;
         let payload: Payload = Arc::new(payload);
+        let mut wakes = WakeBatch::default();
         let (sequence, displaced) = {
             let mut state = state.lock().expect("kernel state");
             let scope = state.event_scope_mut(self)?;
@@ -74,9 +77,11 @@ impl ComponentEvents {
             let recorded = scope
                 .messages
                 .append(T::ID, revision, self.manifest.id, &payload)?;
+            scope.event_waits.wake_topic(T::ID, &mut wakes);
             state.events_changed.notify_all();
             recorded
         };
+        drop(wakes);
         // Last references may run a component's destructor.
         drop(displaced);
         Ok(sequence)
@@ -118,6 +123,52 @@ impl ComponentEvents {
             .upgrade()
             .ok_or(MessageError::Inactive(self.manifest.id))
     }
+
+    async fn wait_async<R>(
+        &self,
+        topic: Option<TopicId>,
+        mut read: impl FnMut(&Scope) -> Option<R>,
+    ) -> Result<R, MessageError> {
+        let mut registration = WaitRegistration {
+            events: self,
+            identity: None,
+        };
+        poll_fn(|context| {
+            // A host waker may run its own code when cloned or dropped.
+            let mut waker = Some(context.waker().clone());
+            let state = self.state()?;
+            let mut state = state.lock().expect("kernel state");
+            let scope = state.event_scope_mut(self)?;
+            if let Some(result) = read(scope) {
+                return Poll::Ready(Ok(result));
+            }
+            let identity = registration.identity.get_or_insert_with(|| Arc::new(()));
+            scope
+                .event_waits
+                .register(identity, &self.owner, topic, &mut waker)?;
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+struct WaitRegistration<'a> {
+    events: &'a ComponentEvents,
+    identity: Option<Arc<()>>,
+}
+
+impl Drop for WaitRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(identity) = &self.identity
+            && let Some(state) = self.events.state.upgrade()
+        {
+            let removed = state
+                .lock()
+                .expect("kernel state")
+                .remove_event_wait(&self.events.scope, identity);
+            drop(removed);
+        }
+    }
 }
 
 pub struct MessageSubscription<T: Topic> {
@@ -153,6 +204,31 @@ impl<T: Topic> MessageSubscription<T> {
                 .messages
                 .read(T::ID, activation, self.sequence)
         };
+        self.finish(records, lagged)
+    }
+
+    /// Wait on the host's executor. Dropping the future releases the wait
+    /// registration and leaves the subscription usable at the same position.
+    pub async fn wait_async(&mut self) -> Result<MessageBatch<T>, MessageError> {
+        let activation = self.events.owner.id.revision;
+        let sequence = self.sequence;
+        let (records, lagged) = self
+            .events
+            .wait_async(Some(T::ID), |scope| {
+                scope
+                    .messages
+                    .ready(T::ID, activation, sequence)
+                    .then(|| scope.messages.read(T::ID, activation, sequence))
+            })
+            .await?;
+        self.finish(records, lagged)
+    }
+
+    fn finish(
+        &mut self,
+        records: Vec<Record>,
+        lagged: bool,
+    ) -> Result<MessageBatch<T>, MessageError> {
         let messages = records
             .into_iter()
             .map(Message::from_record)
@@ -189,6 +265,16 @@ impl LifecycleSubscription {
         Ok(state
             .event_scope(&self.events)?
             .poll_events(&mut self.revision))
+    }
+
+    /// Await the next committed change or loss of this instance's event access.
+    pub async fn wait_async(&mut self) -> Result<EventBatch, MessageError> {
+        let revision = &mut self.revision;
+        self.events
+            .wait_async(None, |scope| {
+                (scope.revision() > *revision).then(|| scope.poll_events(revision))
+            })
+            .await
     }
 }
 
@@ -227,6 +313,7 @@ pub enum MessageError {
     LifecycleForbidden(&'static str),
     Inactive(&'static str),
     Withdrawn(&'static str),
+    AsyncWaitLimit(usize),
     SequenceExhausted(TopicId),
     TypeMismatch(TopicId),
 }
@@ -242,6 +329,9 @@ impl fmt::Display for MessageError {
             }
             Self::Inactive(component) => write!(f, "{component} is not the active instance"),
             Self::Withdrawn(component) => write!(f, "{component} was withdrawn"),
+            Self::AsyncWaitLimit(limit) => {
+                write!(f, "scope async event wait limit of {limit} reached")
+            }
             Self::SequenceExhausted(topic) => write!(f, "sequence exhausted for {topic}"),
             Self::TypeMismatch(topic) => write!(f, "different Rust contract for {topic}"),
         }
@@ -249,6 +339,104 @@ impl fmt::Display for MessageError {
 }
 
 impl Error for MessageError {}
+
+struct EventWaiter {
+    identity: Arc<()>,
+    owner: Arc<TaskOwner>,
+    topic: Option<TopicId>,
+    waker: Waker,
+}
+
+pub(crate) struct EventWaits {
+    waiting: Vec<EventWaiter>,
+    limit: usize,
+}
+
+impl EventWaits {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            waiting: Vec::new(),
+            limit,
+        }
+    }
+
+    fn register(
+        &mut self,
+        identity: &Arc<()>,
+        owner: &Arc<TaskOwner>,
+        topic: Option<TopicId>,
+        waker: &mut Option<Waker>,
+    ) -> Result<(), MessageError> {
+        if let Some(current) = self
+            .waiting
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.identity, identity))
+        {
+            *waker = Some(std::mem::replace(
+                &mut current.waker,
+                waker.take().expect("poll waker"),
+            ));
+        } else {
+            if self.waiting.len() == self.limit {
+                return Err(MessageError::AsyncWaitLimit(self.limit));
+            }
+            self.waiting.push(EventWaiter {
+                identity: identity.clone(),
+                owner: owner.clone(),
+                topic,
+                waker: waker.take().expect("poll waker"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, identity: &Arc<()>) -> Option<Waker> {
+        let position = self
+            .waiting
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.identity, identity))?;
+        Some(self.waiting.swap_remove(position).waker)
+    }
+
+    fn wake_topic(&mut self, topic: TopicId, wakes: &mut WakeBatch) {
+        wakes.0.extend(
+            self.waiting
+                .extract_if(.., |entry| entry.topic == Some(topic))
+                .map(|entry| entry.waker),
+        );
+    }
+
+    pub(crate) fn wake_revision(&mut self, wakes: &mut WakeBatch) {
+        wakes.0.extend(
+            self.waiting
+                .extract_if(.., |entry| {
+                    entry.topic.is_none() || entry.owner.is_cancelled()
+                })
+                .map(|entry| entry.waker),
+        );
+    }
+
+    pub(crate) fn wake_all(&mut self, wakes: &mut WakeBatch) {
+        wakes
+            .0
+            .extend(self.waiting.drain(..).map(|entry| entry.waker));
+    }
+}
+
+/// Declare before acquiring state so unwinding and early returns wake off-lock.
+#[derive(Default)]
+pub(crate) struct WakeBatch(Vec<Waker>);
+
+impl Drop for WakeBatch {
+    fn drop(&mut self) {
+        for waker in self.0.drain(..) {
+            let _ = run_component(|| {
+                waker.wake();
+                Ok(())
+            });
+        }
+    }
+}
 
 type Payload = Arc<dyn Any + Send + Sync>;
 

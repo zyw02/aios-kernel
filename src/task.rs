@@ -31,6 +31,10 @@ impl TaskOwner {
             cancelled: AtomicBool::new(false),
         }
     }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct TaskPool {
@@ -283,7 +287,7 @@ pub struct TaskCancellation<'a> {
 
 impl TaskCancellation<'_> {
     pub fn is_cancelled(&self) -> bool {
-        self.owner.cancelled.load(Ordering::Acquire)
+        self.owner.is_cancelled()
     }
 
     /// Return whether cancellation was requested before the waiting budget expired.

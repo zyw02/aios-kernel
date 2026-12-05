@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
@@ -11,7 +12,7 @@ use crate::call_quota::{CallPermit, CallQuota};
 use crate::component_batch::Factory;
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
-use crate::message::Messages;
+use crate::message::{EventWaits, Messages, WakeBatch};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
@@ -70,6 +71,7 @@ pub struct KernelBuilder {
     components: ComponentBatch,
     event_capacity: Option<NonZeroUsize>,
     message_capacity: Option<NonZeroUsize>,
+    async_event_wait_limit: Option<NonZeroUsize>,
     kernel_call_limit: Option<NonZeroUsize>,
     scope_call_limit: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
@@ -110,6 +112,12 @@ impl KernelBuilder {
     /// Number of messages retained per topic and scope. Defaults to 32.
     pub fn message_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
         self.message_capacity = Some(capacity);
+        self
+    }
+
+    /// Maximum registered asynchronous event waits per scope. Defaults to 64.
+    pub fn async_event_wait_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.async_event_wait_limit = Some(limit);
         self
     }
 
@@ -167,6 +175,7 @@ impl KernelBuilder {
             scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
                 message_capacity: self.message_capacity.map_or(32, NonZeroUsize::get),
+                async_event_wait_limit: self.async_event_wait_limit.map_or(64, NonZeroUsize::get),
                 task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
                 call_quota: self.kernel_call_limit.map(CallQuota::new),
                 scope_call_limit: self.scope_call_limit,
@@ -194,6 +203,7 @@ pub struct Kernel {
 pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
     message_capacity: usize,
+    async_event_wait_limit: usize,
     task_limit: usize,
     call_quota: Option<Arc<CallQuota>>,
     scope_call_limit: Option<NonZeroUsize>,
@@ -210,6 +220,7 @@ impl State {
                 self.message_capacity,
                 self.scope_call_limit,
                 self.task_limit,
+                self.async_event_wait_limit,
             )),
             std::collections::btree_map::Entry::Vacant(_) => {
                 return Err(PrepareError::ScopeLimit(limit));
@@ -260,6 +271,10 @@ impl State {
         scope.check_event_access(events)?;
         Ok(scope)
     }
+
+    pub(crate) fn remove_event_wait(&mut self, scope: &str, identity: &Arc<()>) -> Option<Waker> {
+        self.scopes.get_mut(scope)?.event_waits.remove(identity)
+    }
 }
 
 pub(crate) struct Scope {
@@ -277,10 +292,16 @@ pub(crate) struct Scope {
     task_pool: Arc<TaskPool>,
     call_quota: Option<Arc<CallQuota>>,
     pub(crate) messages: Messages,
+    pub(crate) event_waits: EventWaits,
 }
 
 impl Scope {
-    fn new(message_capacity: usize, call_limit: Option<NonZeroUsize>, task_limit: usize) -> Self {
+    fn new(
+        message_capacity: usize,
+        call_limit: Option<NonZeroUsize>,
+        task_limit: usize,
+        async_event_wait_limit: usize,
+    ) -> Self {
         Self {
             identity: Arc::new(()),
             phase: ScopePhase::Open,
@@ -296,6 +317,7 @@ impl Scope {
             task_pool: Arc::new(TaskPool::new(task_limit)),
             call_quota: call_limit.map(CallQuota::new),
             messages: Messages::new(message_capacity),
+            event_waits: EventWaits::new(async_event_wait_limit),
         }
     }
 
@@ -689,6 +711,7 @@ impl Kernel {
         observation: AvailabilityObservation,
         available: &[&str],
     ) -> Result<ScopeStatus, AvailabilityError> {
+        let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
         let scope = state
             .scopes
@@ -706,6 +729,7 @@ impl Kernel {
         scope.observations_applied = observation.sequence;
         let status = scope.status();
         if changed {
+            scope.event_waits.wake_revision(&mut wakes);
             state.events_changed.notify_all();
         }
         Ok(status)
@@ -929,6 +953,7 @@ impl Kernel {
         // Keep these factory owners outside the state lock, even on a rejected selection.
         let registered = self.registered_components();
         let target = Self::resolve_selection(&registered, configured);
+        let mut wakes = WakeBatch::default();
         let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
             let target = match target {
@@ -953,6 +978,7 @@ impl Kernel {
                         .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
                     current_scope.observations_applied = current_scope.observations_issued;
                     if changed {
+                        current_scope.event_waits.wake_revision(&mut wakes);
                         signal.notify_all();
                     }
                     current_scope
@@ -984,6 +1010,7 @@ impl Kernel {
                 .map_err(ReconcileError::Prepare)?;
             (target, suspended, preparation)
         };
+        drop(wakes);
         drop(registered);
         let prepared = self
             .prepare_plan(scope, target, preparation)
@@ -1143,6 +1170,7 @@ impl Kernel {
         {
             return Err(CommitError::ForeignKernel);
         }
+        let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
         let scope_state = state
             .scopes
@@ -1193,9 +1221,11 @@ impl Kernel {
             },
             self.event_capacity,
         );
+        scope_state.event_waits.wake_revision(&mut wakes);
         state.events_changed.notify_all();
         drop(state);
         prepared.tasks.activate();
+        drop(wakes);
         Ok(revision)
     }
 
@@ -1221,11 +1251,13 @@ impl Kernel {
     /// Revoke the current scope and begin draining its work. Use
     /// `collect_retired` to finish reclamation and free the scope's slot.
     pub fn close_scope(&self, name: &str) -> ScopeClosure {
+        let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
         let Some(scope) = state.scopes.get_mut(name) else {
             return ScopeClosure::Closed;
         };
         let report = scope.close();
+        scope.event_waits.wake_all(&mut wakes);
         state.events_changed.notify_all();
         report
     }
@@ -1236,6 +1268,7 @@ impl Kernel {
         &self,
         snapshot: &RegistrySnapshot,
     ) -> Result<ScopeClosure, StaleRegistry> {
+        let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
         let scope = state
             .scopes
@@ -1243,6 +1276,7 @@ impl Kernel {
             .filter(|scope| scope.matches_registry(snapshot))
             .ok_or(StaleRegistry)?;
         let report = scope.close();
+        scope.event_waits.wake_all(&mut wakes);
         state.events_changed.notify_all();
         Ok(report)
     }
@@ -1476,16 +1510,16 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        let state = self.state.lock().expect("kernel state");
-        for generation in state
-            .scopes
-            .values()
-            .filter_map(|scope| scope.active.as_ref())
-        {
-            generation.gate.close();
-            generation
-                .task_pool
-                .cancel(generation.owners.values().map(Arc::as_ref));
+        let mut wakes = WakeBatch::default();
+        let mut state = self.state.lock().expect("kernel state");
+        for scope in state.scopes.values_mut() {
+            if let Some(generation) = &scope.active {
+                generation.gate.close();
+                generation
+                    .task_pool
+                    .cancel(generation.owners.values().map(Arc::as_ref));
+            }
+            scope.event_waits.wake_all(&mut wakes);
         }
         state.events_changed.notify_all();
     }

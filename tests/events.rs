@@ -1,5 +1,8 @@
+use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
@@ -89,6 +92,22 @@ fn events<S: Service<Api = ComponentEvents>>(kernel: &Kernel, scope: &str) -> Co
         .unwrap()
         .call(|events, _| events.clone())
         .unwrap()
+}
+
+#[derive(Default)]
+struct EventWake {
+    kernel: Weak<Kernel>,
+    count: AtomicUsize,
+}
+
+impl Wake for EventWake {
+    fn wake(self: Arc<Self>) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            // Reentering a read proves the host waker runs off the state lock.
+            let _ = kernel.status("main");
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[test]
@@ -259,6 +278,147 @@ fn native_topics_preserve_scope_and_instance_authority_across_commits() {
     assert_eq!(changes[0].change, ScopeChange::Withdrawal(vec!["writer"]));
     assert_eq!(changes[0].components, ["reader"]);
     assert_eq!(changes[1].change, ScopeChange::Assembly);
+}
+
+#[test]
+fn async_topic_wait_preserves_lag_and_releases_its_registration_on_cancellation() {
+    let mut builder = KernelBuilder::new();
+    builder.message_capacity(NonZeroUsize::MIN);
+    builder.async_event_wait_limit(NonZeroUsize::MIN);
+    register_topics(&mut builder);
+    let kernel = Arc::new(builder.build());
+    for scope in ["main", "other"] {
+        kernel
+            .commit(kernel.prepare(scope, &["writer", "reader"]).unwrap())
+            .unwrap();
+    }
+    let reader = events::<Reader>(&kernel, "main");
+    let writer = events::<Writer>(&kernel, "main");
+    let mut stream = reader.subscribe::<Update>().unwrap();
+    let mut spare = reader.subscribe::<Update>().unwrap();
+    let previous = Arc::new(EventWake::default());
+    let current = Arc::new(EventWake {
+        kernel: Arc::downgrade(&kernel),
+        ..EventWake::default()
+    });
+    let previous_waker = Waker::from(previous.clone());
+    let current_waker = Waker::from(current.clone());
+    let mut context = Context::from_waker(&current_waker);
+
+    let mut wait = Box::pin(stream.wait_async());
+    fn assert_send(_: &impl Send) {}
+    assert_send(&wait);
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&previous_waker))
+            .is_pending()
+    );
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(matches!(
+        std::pin::pin!(spare.wait_async()).poll(&mut context),
+        Poll::Ready(Err(MessageError::AsyncWaitLimit(1)))
+    ));
+    writer.publish::<Noise>(()).unwrap();
+    events::<Writer>(&kernel, "other")
+        .publish::<Update>(0)
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("main", &["writer", "reader"]).unwrap())
+        .unwrap();
+    assert_eq!(current.count.load(Ordering::Relaxed), 0);
+
+    writer.publish::<Update>(1).unwrap();
+    writer.publish::<Update>(2).unwrap();
+    assert_eq!(previous.count.load(Ordering::Relaxed), 0);
+    assert_eq!(current.count.load(Ordering::Relaxed), 1);
+    let Poll::Ready(Ok(batch)) = wait.as_mut().poll(&mut context) else {
+        panic!("expected messages after publication");
+    };
+    assert!(batch.lagged);
+    assert_eq!(*batch.messages[0].payload, 2);
+    drop(wait);
+
+    // Advance to the latest event before observing the cancelled wait's slot.
+    spare.poll().unwrap();
+    let mut cancelled = Box::pin(stream.wait_async());
+    assert!(cancelled.as_mut().poll(&mut context).is_pending());
+    drop(cancelled);
+    let mut retry = Box::pin(spare.wait_async());
+    assert!(retry.as_mut().poll(&mut context).is_pending());
+    writer.publish::<Update>(3).unwrap();
+    assert_eq!(current.count.load(Ordering::Relaxed), 2);
+    let Poll::Ready(Ok(batch)) = retry.as_mut().poll(&mut context) else {
+        panic!("expected the next message");
+    };
+    assert_eq!(*batch.messages[0].payload, 3);
+}
+
+#[test]
+fn async_event_waits_wake_for_commits_withdrawal_and_scope_close() {
+    let mut builder = KernelBuilder::new();
+    register_topics(&mut builder);
+    let kernel = Arc::new(builder.build());
+    let selection = ["writer", "reader"];
+    kernel
+        .commit(kernel.prepare("main", &selection).unwrap())
+        .unwrap();
+    let notify = Arc::new(EventWake {
+        kernel: Arc::downgrade(&kernel),
+        ..EventWake::default()
+    });
+    let waker = Waker::from(notify.clone());
+    let mut context = Context::from_waker(&waker);
+    let reader = events::<Reader>(&kernel, "main");
+    let mut updates = reader.subscribe::<Update>().unwrap();
+    let mut lifecycle = reader.subscribe_lifecycle().unwrap();
+    lifecycle.poll().unwrap();
+    let mut update_wait = Box::pin(updates.wait_async());
+    let mut lifecycle_wait = Box::pin(lifecycle.wait_async());
+    assert!(update_wait.as_mut().poll(&mut context).is_pending());
+    assert!(lifecycle_wait.as_mut().poll(&mut context).is_pending());
+
+    kernel
+        .commit(kernel.prepare("main", &selection).unwrap())
+        .unwrap();
+    assert_eq!(notify.count.load(Ordering::Relaxed), 1);
+    let Poll::Ready(Ok(EventBatch::Events(changes))) = lifecycle_wait.as_mut().poll(&mut context)
+    else {
+        panic!("expected a committed lifecycle notification");
+    };
+    assert_eq!(changes[0].revision, 2);
+    drop(lifecycle_wait);
+    let mut lifecycle_wait = Box::pin(lifecycle.wait_async());
+    assert!(lifecycle_wait.as_mut().poll(&mut context).is_pending());
+    // This applies a withdrawal even though the new selection is invalid.
+    assert!(matches!(
+        kernel.reconcile("main", &["unknown"], &["writer"]),
+        Err(ReconcileError::Prepare(_))
+    ));
+    assert_eq!(notify.count.load(Ordering::Relaxed), 3);
+    assert!(matches!(
+        update_wait.as_mut().poll(&mut context),
+        Poll::Ready(Err(MessageError::Withdrawn("reader")))
+    ));
+    assert!(matches!(
+        lifecycle_wait.as_mut().poll(&mut context),
+        Poll::Ready(Err(MessageError::Withdrawn("reader")))
+    ));
+
+    kernel.reconcile("main", &selection, &selection).unwrap();
+    let mut current = events::<Reader>(&kernel, "main")
+        .subscribe::<Update>()
+        .unwrap();
+    let mut wait = Box::pin(current.wait_async());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(matches!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining { .. }
+    ));
+    assert_eq!(notify.count.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(Err(MessageError::Inactive("reader")))
+    ));
 }
 
 #[test]
