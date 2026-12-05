@@ -8,10 +8,10 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CapacityBlocker, CleanupFailure,
     CommitError, ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch,
-    Kernel, KernelBuilder, Manifest, OpenScopeError, PreparationCancellation, PrepareError,
-    ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service,
-    ServiceId, ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason,
-    UnregisterError,
+    ExclusiveResourceConflict, Kernel, KernelBuilder, Manifest, OpenScopeError,
+    PreparationCancellation, PrepareError, ReconcileError, RestartReason, ScopeChange,
+    ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference,
+    StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -5034,6 +5034,115 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
 }
 
 #[test]
+fn preview_reports_exclusive_conflicts_from_start_through_retirement() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_configured(
+            Manifest::new("camera").reserves_exclusively("device.camera"),
+            move |_, _: &u8| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("mic").reserves_exclusively("device.mic"),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let retained = ComponentSelection::configured("camera", 1u8);
+    let replacement = ComponentSelection::configured("camera", 2u8);
+    let mic = ComponentSelection::new("mic");
+    let initial = kernel
+        .prepare_configured("main", std::slice::from_ref(&retained))
+        .unwrap();
+    assert_eq!(kernel.commit(initial), Ok(1));
+
+    let snapshot = kernel.registry("main").unwrap();
+    let retain_camera = [retained, mic.clone()];
+    let fits = kernel
+        .preview_configured_at(&snapshot, &retain_camera)
+        .unwrap();
+    assert!(fits.exclusive_resource_conflicts().is_empty());
+
+    let other = kernel.prepare("other", &["mic"]).unwrap();
+    let has_both = |preview: &aios_kernel::AssemblyPreview| {
+        assert!(matches!(
+            preview.exclusive_resource_conflicts(),
+            [
+                ExclusiveResourceConflict {
+                    resource: "device.camera",
+                    component: "camera",
+                    holder_scope: camera_scope,
+                    holder_component: "camera",
+                    cleanup_failed: false,
+                    ..
+                },
+                ExclusiveResourceConflict {
+                    resource: "device.mic",
+                    component: "mic",
+                    holder_scope: mic_scope,
+                    holder_component: "mic",
+                    cleanup_failed: false,
+                    ..
+                },
+            ] if camera_scope == "main" && mic_scope == "other"
+        ));
+    };
+    let replace_camera = [replacement, mic];
+    has_both(
+        &kernel
+            .preview_configured_at(&snapshot, &replace_camera)
+            .unwrap(),
+    );
+    assert!(matches!(
+        kernel
+            .preview_configured_at(&snapshot, &retain_camera)
+            .unwrap()
+            .exclusive_resource_conflicts(),
+        [ExclusiveResourceConflict {
+            resource: "device.mic",
+            ..
+        }]
+    ));
+    assert!(matches!(
+        kernel.prepare_preview(fits),
+        Err(PrepareError::ExclusiveResourceBusy {
+            resource: "device.mic",
+            ..
+        })
+    ));
+
+    assert_eq!(kernel.commit(other), Ok(1));
+    assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(2));
+    assert_eq!(kernel.commit(kernel.prepare("other", &[]).unwrap()), Ok(2));
+    let staged = kernel.registry("main").unwrap();
+    let waiting = kernel
+        .preview_configured_at(&staged, &replace_camera)
+        .unwrap();
+    has_both(&waiting);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(kernel.status("main").revision, 2);
+    assert!(
+        kernel
+            .preview_configured_at(&staged, &replace_camera)
+            .unwrap()
+            .exclusive_resource_conflicts()
+            .is_empty()
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(waiting).unwrap()),
+        Ok(3)
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn previews_detect_selected_availability_and_factory_changes_without_a_new_revision() {
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = starts.clone();
@@ -5493,6 +5602,9 @@ fn failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation() {
         )
         .unwrap();
     let kernel = builder.build();
+    kernel.open_scope("other", ScopeLimits::default()).unwrap();
+    let target = kernel.registry("other").unwrap();
+    let desired = [ComponentSelection::new("replacement")];
     let fail_to_start = || {
         assert!(matches!(
             kernel.prepare("scope", &["broken"]),
@@ -5500,8 +5612,20 @@ fn failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation() {
         ));
     };
     let assert_unavailable = || {
+        let preview = kernel.preview_configured_at(&target, &desired).unwrap();
         assert!(matches!(
-            kernel.prepare("other", &["replacement"]),
+            preview.exclusive_resource_conflicts(),
+            [ExclusiveResourceConflict {
+                resource: RESOURCE,
+                component: "replacement",
+                holder_scope,
+                holder_component: "broken",
+                cleanup_failed: true,
+                ..
+            }] if holder_scope == "scope"
+        ));
+        assert!(matches!(
+            kernel.prepare_preview(preview),
             Err(PrepareError::ExclusiveResourceBusy {
                 resource: RESOURCE,
                 cleanup_failed: true,

@@ -23,10 +23,10 @@ use crate::task::{
 use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
-    EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
-    PreparationCancellation, RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service,
-    ServiceFuture, ServiceHandle, ServiceKey, StaleRegistry, StartContext, StartResult, Suspension,
-    TaskContext, UnregisterError,
+    EventBatch, EventCursor, EventError, ExclusiveResourceConflict, ExclusiveResourceFailure,
+    Manifest, MessageError, Plan, PreparationCancellation, RegisteredService, RegistrySnapshot,
+    ScopeChange, ScopePhase, Service, ServiceFuture, ServiceHandle, ServiceKey, StaleRegistry,
+    StartContext, StartResult, Suspension, TaskContext, UnregisterError,
 };
 
 struct ResolvedSelection {
@@ -1140,12 +1140,7 @@ impl Kernel {
             let capacity = AssemblyCapacity {
                 new_instances: changes
                     .iter()
-                    .filter(|change| {
-                        matches!(
-                            change,
-                            ComponentChange::Start(_) | ComponentChange::Restart { .. }
-                        )
-                    })
+                    .filter_map(ComponentChange::new_instance)
                     .count(),
                 scope_instances: CapacityUsage {
                     in_use: scope.instance_quota.in_use(),
@@ -1174,6 +1169,10 @@ impl Kernel {
                 capacity,
             )
         };
+        let exclusive_conflicts = self.exclusive.conflicts(
+            &selection.catalog,
+            changes.iter().filter_map(ComponentChange::new_instance),
+        );
         Ok(AssemblyPreview {
             scope: snapshot.scope.clone(),
             base_revision: snapshot.revision,
@@ -1188,6 +1187,7 @@ impl Kernel {
             availability,
             changes,
             capacity,
+            exclusive_conflicts,
         })
     }
 
@@ -1601,17 +1601,14 @@ impl Kernel {
             scope: local,
             kernel: global,
         };
-        let requests: Vec<_> = plan
+        let new_instances = plan
             .startup_order()
             .iter()
-            .filter_map(|&id| {
-                let manifest = catalog.manifest(id).expect("registered component");
-                let resources = &manifest.exclusive_resources;
-                (!resources.is_empty() && !preparation.resources.contains(id))
-                    .then_some((id, resources))
-            })
-            .collect();
-        let mut leases = self.exclusive.reserve(&event_scope, &requests)?;
+            .copied()
+            .filter(|&id| !preparation.resources.contains(id));
+        let mut leases = self
+            .exclusive
+            .reserve(&event_scope, &catalog, new_instances)?;
         let mut tasks = PendingTasks::default();
         for &id in plan.startup_order() {
             if preparation.resources.contains(id) {
@@ -2261,6 +2258,7 @@ pub struct AssemblyPreview {
     availability: AvailabilityBasis,
     changes: Vec<ComponentChange>,
     capacity: AssemblyCapacity,
+    exclusive_conflicts: Vec<ExclusiveResourceConflict>,
 }
 
 impl AssemblyPreview {
@@ -2287,6 +2285,13 @@ impl AssemblyPreview {
     /// Preparation and commit independently enforce the current limits.
     pub fn capacity(&self) -> AssemblyCapacity {
         self.capacity
+    }
+
+    /// Occupied exclusive resources requested by instances that need to start.
+    /// Each entry reflects the owner's state when read, which can change even
+    /// without a new scope revision. Preparation checks ownership again.
+    pub fn exclusive_resource_conflicts(&self) -> &[ExclusiveResourceConflict] {
+        &self.exclusive_conflicts
     }
 }
 
@@ -2367,6 +2372,15 @@ pub enum ComponentChange {
         reason: RestartReason,
     },
     Remove(&'static str),
+}
+
+impl ComponentChange {
+    fn new_instance(&self) -> Option<&'static str> {
+        match self {
+            Self::Start(component) | Self::Restart { component, .. } => Some(component),
+            Self::Retain(_) | Self::Remove(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

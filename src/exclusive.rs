@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use crate::PrepareError;
+use crate::{Catalog, PrepareError};
 
 type ResourceOwners = BTreeMap<&'static str, ResourceOwner>;
+type ResourceRequest<'a> = (&'static str, &'a BTreeSet<&'static str>);
 
 #[derive(Default)]
 pub(crate) struct ExclusiveResources {
@@ -14,6 +15,18 @@ struct ResourceOwner {
     scope: Arc<str>,
     component: &'static str,
     failure: Option<Arc<()>>,
+}
+
+/// A requested resource and the owner observed while previewing an assembly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ExclusiveResourceConflict {
+    pub resource: &'static str,
+    pub component: &'static str,
+    pub holder_scope: String,
+    pub holder_component: &'static str,
+    /// The owner failed cleanup. The host must recover the resource.
+    pub cleanup_failed: bool,
 }
 
 /// Proof that the host has inspected a particular resource cleanup failure.
@@ -30,31 +43,49 @@ pub(crate) struct ExclusiveLease {
 }
 
 impl ExclusiveResources {
+    pub(crate) fn conflicts(
+        &self,
+        catalog: &Catalog,
+        new_instances: impl Iterator<Item = &'static str>,
+    ) -> Vec<ExclusiveResourceConflict> {
+        let requests = requests_for(catalog, new_instances);
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let owners = self.owners.lock().expect("exclusive resources");
+        observed_conflicts(&owners, &requests).collect()
+    }
+
     pub(crate) fn reserve(
         &self,
         scope: &Arc<str>,
-        requests: &[(&'static str, &BTreeSet<&'static str>)],
+        catalog: &Catalog,
+        new_instances: impl Iterator<Item = &'static str>,
     ) -> Result<BTreeMap<&'static str, ExclusiveLease>, PrepareError> {
+        let requests = requests_for(catalog, new_instances);
         let mut leases = BTreeMap::new();
         if requests.is_empty() {
             return Ok(leases);
         }
 
         let mut owners = self.owners.lock().expect("exclusive resources");
-        for &(component, resources) in requests {
-            for &resource in resources {
-                if let Some(owner) = owners.get(resource) {
-                    return Err(PrepareError::ExclusiveResourceBusy {
-                        resource,
-                        component,
-                        holder_scope: owner.scope.to_string(),
-                        holder_component: owner.component,
-                        cleanup_failed: owner.failure.is_some(),
-                    });
-                }
-            }
+        if let Some(ExclusiveResourceConflict {
+            resource,
+            component,
+            holder_scope,
+            holder_component,
+            cleanup_failed,
+        }) = observed_conflicts(&owners, &requests).next()
+        {
+            return Err(PrepareError::ExclusiveResourceBusy {
+                resource,
+                component,
+                holder_scope,
+                holder_component,
+                cleanup_failed,
+            });
         }
-        for &(component, resources) in requests {
+        for (component, resources) in requests {
             for &resource in resources {
                 owners.insert(
                     resource,
@@ -98,6 +129,37 @@ impl ExclusiveResources {
         }
         false
     }
+}
+
+fn requests_for(
+    catalog: &Catalog,
+    new_instances: impl Iterator<Item = &'static str>,
+) -> Vec<ResourceRequest<'_>> {
+    new_instances
+        .filter_map(|id| {
+            let manifest = catalog.manifest(id).expect("registered component");
+            let resources = &manifest.exclusive_resources;
+            (!resources.is_empty()).then_some((id, resources))
+        })
+        .collect()
+}
+
+fn observed_conflicts<'a>(
+    owners: &'a ResourceOwners,
+    requests: &'a [ResourceRequest<'_>],
+) -> impl Iterator<Item = ExclusiveResourceConflict> + 'a {
+    requests.iter().flat_map(move |&(component, resources)| {
+        resources.iter().filter_map(move |&resource| {
+            let owner = owners.get(resource)?;
+            Some(ExclusiveResourceConflict {
+                resource,
+                component,
+                holder_scope: owner.scope.to_string(),
+                holder_component: owner.component,
+                cleanup_failed: owner.failure.is_some(),
+            })
+        })
+    })
 }
 
 impl ExclusiveLease {

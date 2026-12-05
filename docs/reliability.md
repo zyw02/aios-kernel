@@ -66,6 +66,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K51 | 失效的异步候选一直挂起，耗尽装配名额或独占资源 | 使用同一个状态锁核验候选资格、保存当前执行器唤醒句柄，以及撤下失效候选的等待。作用域关闭、修订推进和目标可用性变化在锁外唤醒 | TLA+ `InvalidStartupReleases`，以及 `availability_changes_during_async_startup_poll_still_schedule_cleanup` 等 Rust 回归用例 |
 | K52 | 等待异步替代服务就绪或取消时，故障服务仍可接纳调用或重新可见 | 先应用可用性并撤回故障分支，再等待私有启动。撤回生效后不随候选撤销。重试校验快照并按最新可用性重新解析依赖 | `async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement` |
 | K53 | 宿主低估新旧实例共存需要的名额，或把预览的容量当成已获得的名额 | 预览显示额外实例需求及观测到的额度。实际准备和提交各自检查当时用量。回收归还额度后，仍在有效修订上的预览可以使用 | `previews_match_instance_changes_without_starting_or_reserving_components` 和 `preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision` |
+| K54 | 宿主把计划移除的实例视为已释放资源，或把未发现冲突的预览视为已预留资源 | 预览和实际预留读取同一张占用表，包含私有启动、退役和清理失败尚未解除的占用。实际预留重新检查全部声明 | `preview_reports_exclusive_conflicts_from_start_through_retirement` 和 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
 
 ## 形式化检查及范围
 
