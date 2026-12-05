@@ -821,7 +821,11 @@ fn closing_scope_retains_its_slot_without_blocking_another_scope_cleanup() {
     ));
 
     let collector = kernel.clone();
-    let worker = std::thread::spawn(move || collector.collect_retired(Duration::ZERO));
+    let worker = std::thread::spawn(move || {
+        collector
+            .collect_scope_retired("main", Duration::ZERO)
+            .unwrap()
+    });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(
         kernel.prepare("other", &[]),

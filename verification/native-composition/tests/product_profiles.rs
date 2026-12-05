@@ -156,7 +156,13 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
 
     let restored = kernel.prepare_configured("full", &full).unwrap();
     assert_eq!(kernel.commit(restored), Ok(3));
-    assert_eq!(kernel.collect_retired(timeout).pending, 0);
+    assert_eq!(
+        kernel
+            .collect_scope_retired("full", timeout)
+            .unwrap()
+            .pending,
+        0
+    );
     kernel
         .unregister_components(&[expanded_source::ID])
         .unwrap();

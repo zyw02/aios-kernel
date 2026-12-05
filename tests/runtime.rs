@@ -2556,6 +2556,91 @@ fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_fini
 }
 
 #[test]
+fn scope_retirement_excludes_other_ready_or_running_cleanups() {
+    let timeout = Duration::from_secs(5);
+    let (entered, ready) = mpsc::channel();
+    let (finish, finishing) = mpsc::channel();
+    let finishing = Arc::new(Mutex::new(finishing));
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("slow"), move |ctx| {
+            let entered = entered.clone();
+            let finishing = finishing.clone();
+            ctx.defer(move |_| {
+                entered.send(())?;
+                finishing.lock().unwrap().recv_timeout(timeout)?;
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+    register_store(&mut builder, "fast", "ready");
+    let kernel = builder.build();
+    assert!(
+        kernel
+            .collect_scope_retired("absent", Duration::ZERO)
+            .is_none()
+    );
+
+    kernel
+        .commit(kernel.prepare("a-slow", &["slow"]).unwrap())
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("b-fast", &["fast"]).unwrap())
+        .unwrap();
+    let uncommitted = kernel.prepare("c-empty", &[]).unwrap();
+    for scope in ["a-slow", "b-fast", "c-empty"] {
+        kernel.close_scope(scope);
+    }
+    drop(uncommitted);
+    let fast = kernel
+        .collect_scope_retired("b-fast", Duration::ZERO)
+        .unwrap();
+    assert_eq!(fast.pending, 0);
+    assert_eq!(fast.cleaned.len(), 1);
+    assert_eq!(fast.cleaned[0].scope, "b-fast");
+    assert_eq!(fast.closed_scopes.len(), 1);
+    assert_eq!(fast.closed_scopes[0].scope, "b-fast");
+    assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(matches!(
+        kernel.prepare("c-empty", &[]),
+        Err(PrepareError::ScopeClosing(_))
+    ));
+
+    std::thread::scope(|threads| {
+        let slow = threads.spawn(|| {
+            kernel
+                .collect_scope_retired("a-slow", Duration::ZERO)
+                .unwrap()
+        });
+        ready.recv_timeout(timeout).unwrap();
+
+        kernel
+            .commit(kernel.prepare("b-fast", &["fast"]).unwrap())
+            .unwrap();
+        kernel.close_scope("b-fast");
+        let fast = kernel
+            .collect_scope_retired("b-fast", Duration::ZERO)
+            .unwrap();
+        assert_eq!(fast.cleaned.len(), 1);
+        assert_eq!(fast.closed_scopes.len(), 1);
+        assert_eq!(fast.closed_scopes[0].scope, "b-fast");
+        assert!(kernel.registry("a-slow").is_some());
+
+        finish.send(()).unwrap();
+        let slow = slow.join().unwrap();
+        assert_eq!(slow.cleaned.len(), 1);
+        assert!(slow.cleaned[0].failures.is_empty());
+        assert_eq!(slow.closed_scopes.len(), 1);
+        assert_eq!(slow.closed_scopes[0].scope, "a-slow");
+    });
+
+    let remaining = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(remaining.closed_scopes.len(), 1);
+    assert_eq!(remaining.closed_scopes[0].scope, "c-empty");
+}
+
+#[test]
 fn retirement_backlog_blocks_only_changes_in_the_affected_scope() {
     let mut builder = KernelBuilder::new();
     builder.retirement_limit(std::num::NonZeroUsize::MIN);

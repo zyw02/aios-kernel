@@ -1449,7 +1449,7 @@ impl Kernel {
     }
 
     /// Revoke the current scope and begin draining its work. Use
-    /// `collect_retired` to finish reclamation and free the scope's slot.
+    /// `collect_scope_retired` to finish reclamation and free the scope's slot.
     pub fn close_scope(&self, name: &str) -> ScopeClosure {
         let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
@@ -1603,13 +1603,41 @@ impl Kernel {
     /// The budget applies to waiting for calls and tasks. Instances still held
     /// by another view remain pending. Synchronous cleanup runs to completion.
     pub fn collect_retired(&self, budget: Duration) -> ReapReport {
+        self.collect_retirements(budget, |_, _| true)
+    }
+
+    /// Reclaim retired assemblies and a pending closure in one scope.
+    /// The report only covers the scope incarnation found at entry. Returns
+    /// `None` if the name had no scope at entry.
+    /// The budget applies to waiting for calls and tasks in this scope.
+    /// Synchronous cleanup runs to completion.
+    pub fn collect_scope_retired(&self, name: &str, budget: Duration) -> Option<ReapReport> {
+        let identity = self
+            .state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .get(name)?
+            .identity
+            .clone();
+        Some(self.collect_retirements(budget, |candidate, scope| {
+            candidate == name && Arc::ptr_eq(&scope.identity, &identity)
+        }))
+    }
+
+    fn collect_retirements(
+        &self,
+        budget: Duration,
+        includes: impl Fn(&str, &Scope) -> bool,
+    ) -> ReapReport {
         let retired: Vec<_> = self
             .state
             .lock()
             .expect("kernel state")
             .scopes
-            .values()
-            .flat_map(|scope| scope.retired.iter().cloned())
+            .iter()
+            .filter(|(name, scope)| includes(name, scope))
+            .flat_map(|(_, scope)| scope.retired.iter().cloned())
             .collect();
         let start = Instant::now();
         let mut cleaned = Vec::new();
@@ -1647,8 +1675,9 @@ impl Kernel {
             .lock()
             .expect("kernel state")
             .scopes
-            .values()
-            .flat_map(|scope| &scope.retired)
+            .iter()
+            .filter(|(name, scope)| includes(name, scope))
+            .flat_map(|(_, scope)| &scope.retired)
             .map(|retired| {
                 let generation = &retired.generation;
                 let activity = generation.gate.state.lock().expect("call gate");
@@ -1665,18 +1694,18 @@ impl Kernel {
             cleaned,
             pending: pending_retirements.len(),
             pending_retirements,
-            closed_scopes: self.purge_closed_scopes(),
+            closed_scopes: self.purge_closed_scopes(includes),
         }
     }
 
-    fn purge_closed_scopes(&self) -> Vec<ClosedScope> {
+    fn purge_closed_scopes(&self, includes: impl Fn(&str, &Scope) -> bool) -> Vec<ClosedScope> {
         let ready: Vec<_> = self
             .state
             .lock()
             .expect("kernel state")
             .scopes
             .iter()
-            .filter(|(_, scope)| scope.ready_to_purge())
+            .filter(|(name, scope)| includes(name, scope) && scope.ready_to_purge())
             .map(|(name, scope)| (name.clone(), scope.identity.clone()))
             .collect();
         let mut closed = Vec::new();
