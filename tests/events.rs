@@ -8,7 +8,7 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, ClosedScope, CommitEvent, ComponentEvents, EventBatch, EventError, Kernel,
     KernelBuilder, Manifest, MessageError, PrepareError, ReconcileError, ScopeChange, ScopeClosure,
-    ScopeLimits, ScopeStatus, Service, ServiceId, Topic, TopicId,
+    ScopeLimits, ScopePhase, ScopeStatus, Service, ServiceId, Topic, TopicId,
 };
 
 struct Update;
@@ -267,6 +267,14 @@ fn explicit_scope_profiles_bound_events_and_waits_independently() {
         Poll::Ready(Err(MessageError::AsyncWaitLimit(1)))
     ));
     assert!(independent_wait.as_mut().poll(&mut cx).is_pending());
+    let compact = kernel.scope_usage("compact").unwrap();
+    assert_eq!(compact.lifecycle_events, 1);
+    assert_eq!(compact.async_event_waits, 1);
+    assert_eq!(compact.accounted_payload_bytes, Some(0));
+    let full = kernel.scope_usage("full").unwrap();
+    assert_eq!(full.lifecycle_events, 2);
+    assert_eq!(full.async_event_waits, 1);
+    assert_eq!(full.accounted_payload_bytes, None);
     assert_eq!(
         events::<Writer>(&kernel, "compact").publish::<Update>(1),
         Err(MessageError::PayloadLimit {
@@ -283,6 +291,14 @@ fn explicit_scope_profiles_bound_events_and_waits_independently() {
         matches!(independent_wait.as_mut().poll(&mut cx), Poll::Ready(Ok(batch)) if batch.messages.len() == 1)
     );
     assert!(first_wait.as_mut().poll(&mut cx).is_pending());
+    let compact = kernel.scope_usage("compact").unwrap();
+    assert_eq!(compact.topic_messages, 0);
+    assert_eq!(compact.async_event_waits, 1);
+    let full = kernel.scope_usage("full").unwrap();
+    assert_eq!(full.topic_messages, 1);
+    assert_eq!(full.async_event_waits, 0);
+    drop(first_wait);
+    assert_eq!(kernel.scope_usage("compact").unwrap().async_event_waits, 0);
 }
 
 #[test]
@@ -466,7 +482,13 @@ fn scope_payload_budget_evicts_oldest_and_rejects_oversized_without_mutation() {
     let mut chunks = writer.subscribe::<Chunk>().unwrap();
 
     assert_eq!(writer.publish::<Update>(10), Ok(1));
+    let usage = kernel.scope_usage("main").unwrap();
+    assert_eq!(usage.topic_messages, 1);
+    assert_eq!(usage.accounted_payload_bytes, Some(8));
     assert_eq!(writer.publish::<Chunk>(Box::new([1; 8])), Ok(1));
+    let chunk_usage = kernel.scope_usage("main").unwrap();
+    assert_eq!(chunk_usage.topic_messages, 1);
+    assert_eq!(chunk_usage.accounted_payload_bytes, Some(limit));
     let batch = updates.poll().unwrap();
     assert!(batch.lagged);
     assert!(batch.messages.is_empty());
@@ -479,6 +501,7 @@ fn scope_payload_budget_evicts_oldest_and_rejects_oversized_without_mutation() {
             limit
         })
     );
+    assert_eq!(kernel.scope_usage("main"), Some(chunk_usage));
     let batch = chunks.poll().unwrap();
     assert!(!batch.lagged);
     assert_eq!(batch.messages.len(), 1);
@@ -911,6 +934,7 @@ fn closing_scope_retains_its_slot_without_blocking_another_scope_cleanup() {
     events::<Writer>(&kernel, "main")
         .publish::<Owned>(OnDispose(entered, std::sync::Mutex::new(resume)))
         .unwrap();
+    assert_eq!(kernel.scope_usage("main").unwrap().topic_messages, 1);
     assert!(matches!(
         kernel.close_scope("main"),
         ScopeClosure::Draining { .. }
@@ -927,6 +951,9 @@ fn closing_scope_retains_its_slot_without_blocking_another_scope_cleanup() {
             .unwrap()
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let usage = kernel.scope_usage("main").unwrap();
+    assert_eq!(usage.phase, ScopePhase::Purging);
+    assert_eq!(usage.topic_messages, 0);
     assert!(matches!(
         kernel.prepare("other", &[]),
         Err(PrepareError::ScopeLimit(2))
@@ -952,4 +979,5 @@ fn closing_scope_retains_its_slot_without_blocking_another_scope_cleanup() {
         }]
     );
     assert_eq!(kernel.close_scope("main"), ScopeClosure::Closed);
+    assert_eq!(kernel.scope_usage("main"), None);
 }

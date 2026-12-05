@@ -79,6 +79,10 @@ impl TaskPool {
         }
     }
 
+    pub(crate) fn in_use(&self) -> usize {
+        self.state.lock().expect("task pool").tasks.len()
+    }
+
     pub(crate) fn add(
         self: &Arc<Self>,
         owner: &Arc<TaskOwner>,

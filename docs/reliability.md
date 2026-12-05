@@ -56,6 +56,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K41 | 低资源产品误用其他产品的容量配置，或首次装配放弃时失去专用额度 | 作用域实例保存自己的固定额度，并与全局准入同时检查。显式作用域只有完成关停和回收才释放名额。同名重开采用新配置和新事件身份 | TLA+ `ScopePolicyFollowsIncarnation`，以及独立额度、首次候选放弃和空作用域事件身份的 Rust 测试 |
 | K42 | 已失去发布资格的候选继续启动组件，或回滚失败在中止时丢失 | 每次启动及准备结束时检查候选的基准修订。失效后停止新增启动，先释放受管任务，再回收组件，报告清理失败并保留失败的独占资源 | TLA+ `StartupUsesCurrent`，以及 `newer_commit_stops_following_startups_and_reports_interrupted_cleanup` |
 | K43 | 后台任务取消异步操作时提前归还调用额度或释放回调仍借用的依赖 | 首次轮询校验任务实例与额度。回调 Future 结束或析构完成后归还调用额度。跨修订持有原视图，过期任务的新操作拒绝进入 | `dropping_a_task_service_future_retains_its_view_and_quota_through_destruction` 和 `TaskContext::with_services_async` 的编译失败用例 |
+| K44 | 宿主漏算旧组合仍占用的额度，或把清除历史中的作用域视为已关闭 | 用量查询读取现行及退役组合，并报告作用域阶段。消息从总线移交清理后，用量显示清理阶段，作用域继续占用名额直至清理完成 | 异步调用退役、独立作用域配置、消息字节预算及作用域并行清理的 Rust 测试 |
 
 ## 形式化检查及范围
 

@@ -37,7 +37,7 @@ pub use runtime::{
     AssemblyPreview, CleanupFailure, ClosedScope, CommitError, ComponentChange, Kernel,
     KernelBuilder, OpenScopeError, PendingRetirement, PrepareError, Prepared, ReapReport,
     ReconcileError, ReconcileReport, RestartReason, RetiredAssembly, ScopeClosure, ScopeStatus,
-    TaskFailure, TaskInfo,
+    ScopeUsage, TaskFailure, TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,

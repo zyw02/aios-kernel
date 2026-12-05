@@ -530,6 +530,27 @@ impl Scope {
         }
     }
 
+    fn usage(&self) -> ScopeUsage {
+        let in_flight_calls = self
+            .active
+            .iter()
+            .chain(self.retired.iter().map(|retirement| &retirement.generation))
+            .map(|generation| generation.gate.state.lock().expect("call gate").calls)
+            .fold(0usize, usize::saturating_add);
+        ScopeUsage {
+            phase: self.phase,
+            revision: self.revision(),
+            preparations: self.preparing,
+            retirements: self.retired.len(),
+            in_flight_calls,
+            managed_tasks: self.task_pool.in_use(),
+            lifecycle_events: self.events.len(),
+            topic_messages: self.messages.retained_messages(),
+            accounted_payload_bytes: self.messages.accounted_payload_bytes(),
+            async_event_waits: self.event_waits.len(),
+        }
+    }
+
     fn registry(&self, name: &str) -> Option<RegistrySnapshot> {
         let revision = self.revision();
         if revision == 0 {
@@ -1460,6 +1481,18 @@ impl Kernel {
         )
     }
 
+    /// Observe the scope's current resource use without running cleanup or
+    /// calling any component. Calls and tasks can finish during the read.
+    /// Returns `None` if the name does not currently have a scope.
+    pub fn scope_usage(&self, name: &str) -> Option<ScopeUsage> {
+        self.state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .get(name)
+            .map(Scope::usage)
+    }
+
     /// Revoke the current scope and begin draining its work. Use
     /// `collect_scope_retired` to finish reclamation and free the scope's slot.
     pub fn close_scope(&self, name: &str) -> ScopeClosure {
@@ -2157,6 +2190,30 @@ impl Drop for Admission {
 pub struct ScopeStatus {
     pub revision: u64,
     pub components: Vec<&'static str>,
+}
+
+/// Resource use observed in one scope, including work draining after a switch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ScopeUsage {
+    pub phase: ScopePhase,
+    pub revision: u64,
+    /// Preparations holding a slot, including private cleanup.
+    pub preparations: usize,
+    /// Retirements holding a slot, including cleanups already running.
+    pub retirements: usize,
+    /// Admitted service operations across active and retiring revisions.
+    pub in_flight_calls: usize,
+    /// Reserved and running tasks, including private and retiring tasks.
+    pub managed_tasks: usize,
+    /// Lifecycle records retained by the bus.
+    pub lifecycle_events: usize,
+    /// Topic records retained by the bus. A purging scope has detached them.
+    pub topic_messages: usize,
+    /// Bytes charged to retained messages, if the scope enables byte accounting.
+    pub accounted_payload_bytes: Option<usize>,
+    /// Registered asynchronous topic and lifecycle waits.
+    pub async_event_waits: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]

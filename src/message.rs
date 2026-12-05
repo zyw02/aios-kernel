@@ -388,6 +388,10 @@ impl EventWaits {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
     fn register(
         &mut self,
         identity: &Arc<()>,
@@ -519,6 +523,14 @@ impl Messages {
             retained_bytes: 0,
             limits,
         }
+    }
+
+    pub(crate) fn retained_messages(&self) -> usize {
+        self.history.len()
+    }
+
+    pub(crate) fn accounted_payload_bytes(&self) -> Option<usize> {
+        self.limits.payload_bytes.map(|_| self.retained_bytes)
     }
 
     fn append(

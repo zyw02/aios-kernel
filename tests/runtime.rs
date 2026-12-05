@@ -2367,9 +2367,13 @@ fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction
     assert_eq!(observed.recv_timeout(timeout).unwrap(), Step::Created);
     let old = kernel.service::<Store>("scope").unwrap();
     assert_eq!(old.call(|value, _| value.clone()).unwrap(), "old data");
+    let usage = kernel.scope_usage("scope").unwrap();
+    assert_eq!(usage.in_flight_calls, 0);
+    assert_eq!(usage.managed_tasks, 1);
     advance.send(()).unwrap();
     assert_eq!(observed.recv_timeout(timeout).unwrap(), Step::Admitted);
     assert_eq!(old.call(|_, _| ()), Err(CallError::ScopeCallLimit(1)));
+    assert_eq!(kernel.scope_usage("scope").unwrap().in_flight_calls, 1);
 
     kernel
         .commit(kernel.prepare("scope", &["new"]).unwrap())
@@ -2381,6 +2385,11 @@ fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction
     );
     let current = kernel.service::<Store>("scope").unwrap();
     assert_eq!(current.call(|_, _| ()), Err(CallError::ScopeCallLimit(1)));
+    let usage = kernel.scope_usage("scope").unwrap();
+    assert_eq!(usage.revision, 2);
+    assert_eq!(usage.retirements, 1);
+    assert_eq!(usage.in_flight_calls, 1);
+    assert_eq!(usage.managed_tasks, 1);
     let report = kernel
         .collect_scope_retired("scope", Duration::ZERO)
         .unwrap();
@@ -2392,6 +2401,10 @@ fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction
     let report = kernel.collect_scope_retired("scope", timeout).unwrap();
     assert_eq!(report.pending, 0);
     assert!(report.cleaned[0].task_failures.is_empty());
+    let usage = kernel.scope_usage("scope").unwrap();
+    assert_eq!(usage.retirements, 0);
+    assert_eq!(usage.in_flight_calls, 0);
+    assert_eq!(usage.managed_tasks, 0);
     assert_eq!(current.call(|value, _| value.clone()).unwrap(), "new data");
 }
 
@@ -2813,6 +2826,8 @@ fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare
     ));
     let full_candidate = kernel.prepare("full", &selected).unwrap();
     let other_full_candidate = kernel.prepare("full", &selected).unwrap();
+    assert_eq!(kernel.scope_usage("compact").unwrap().preparations, 1);
+    assert_eq!(kernel.scope_usage("full").unwrap().preparations, 2);
     assert!(matches!(
         kernel.prepare("full", &selected),
         Err(PrepareError::PreparationLimit(3))
@@ -2820,6 +2835,8 @@ fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare
     drop(compact_candidate);
     drop(other_full_candidate);
     assert_eq!(kernel.scope_limits("compact"), Some(compact));
+    assert_eq!(kernel.scope_usage("compact").unwrap().preparations, 0);
+    assert_eq!(kernel.scope_usage("full").unwrap().preparations, 1);
     kernel.commit(full_candidate).unwrap();
     kernel
         .commit(kernel.prepare("compact", &selected).unwrap())
@@ -2875,6 +2892,9 @@ fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare
     assert_eq!(replace("full"), Ok(3));
 
     kernel.close_scope("compact");
+    let usage = kernel.scope_usage("compact").unwrap();
+    assert_eq!(usage.phase, ScopePhase::Closing);
+    assert_eq!(usage.retirements, 2);
     assert_eq!(
         kernel.open_scope("compact", full),
         Err(OpenScopeError::NameInUse("compact".into()))
@@ -2884,9 +2904,13 @@ fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare
         .unwrap();
     assert_eq!(report.closed_scopes.len(), 1);
     assert_eq!(kernel.scope_limits("compact"), None);
+    assert_eq!(kernel.scope_usage("compact"), None);
     kernel.open_scope("compact", full).unwrap();
     assert_eq!(kernel.scope_limits("compact"), Some(full));
-    assert_eq!(kernel.status("compact").revision, 0);
+    let usage = kernel.scope_usage("compact").unwrap();
+    assert_eq!(usage.phase, ScopePhase::Open);
+    assert_eq!(usage.revision, 0);
+    assert_eq!(usage.lifecycle_events, 0);
     assert_eq!(kernel.status("full").revision, 3);
 }
 
