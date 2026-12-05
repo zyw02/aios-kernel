@@ -49,7 +49,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K34 | 关键任务失效后服务继续对外提供能力，或晚到的故障撤回了健康的替代实例 | 按任务所属实例检查现行和排空中的视图，沿必须依赖撤回。受影响的现行装配发布新的修订和故障通知。候选启动检查依赖的撤回状态 | `critical_activation_failure_revokes_reused_services_and_private_dependency_access`、`retired_critical_task_failure_leaves_a_replacement_with_the_same_id_active` |
 | K35 | 宿主批准的装配影响与实际启动不一致，或目标状态变化后仍使用旧预览 | 预览与准备共用同一套留用规则。准备时复核作用域身份和修订、目标组件登记和可用性变化记录 | `previews_match_instance_changes_without_starting_or_reserving_components`、`previews_detect_selected_availability_and_factory_changes_without_a_new_revision` |
 | K36 | 外部装配配置中的同名服务接到错误接口，或配置文本释放后依赖地址失效 | 通过已登记依赖的接口、主版本和角色解析地址。规划再次校验实际选择的提供者和最低次版本。计划只保存清单声明的地址 | `borrowed_route_names_are_checked_against_registered_contracts`、`runtime_configured_names_produce_the_same_bindings_as_typed_selections` |
-| K37 | 多主题消息历史累计占用作用域内存，或者跨主题淘汰使订阅者漏报丢失 | 限定作用域内历史总条数和可选载荷额度，超限时淘汰最旧消息。单条超限在更改历史之前拒绝。保留主题最后淘汰的序号，使订阅者被唤醒后仍能读到丢失标记。载荷析构在状态锁外执行 | `scope_history_reports_a_gap_when_a_topic_is_fully_evicted`、`scope_payload_budget_evicts_oldest_and_rejects_oversized_without_mutation`、`evicted_message_payloads_are_dropped_outside_the_kernel_lock` |
+| K37 | 多主题消息历史累计占用作用域内存，或者跨主题淘汰使订阅者漏报丢失 | 限定作用域内历史总条数和可选载荷额度，超限时淘汰最旧消息。单条超限在更改历史之前拒绝。保留主题最后淘汰的序号，使订阅者被唤醒后仍能读到丢失标记。载荷析构在状态锁外执行 | TLA+ `MessageRetention`，以及跨主题淘汰、超限拒绝和锁外析构的 Rust 测试 |
 
 ## 形式化检查及范围
 
@@ -61,13 +61,15 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/Notifications.tla` 检查单个作用域内的消息准入与恢复。模型含一个主题、三个可见修订和最多四条消息，队列容量为一。TLC 比较订阅者读到的消息与完整历史，检查保留消息的顺序、缺口标记和失效实例的准入。跨主题、跨作用域及阻塞等待由 Rust 集成测试验证。
 
+`verification/MessageRetention.tla` 检查同一作用域内两个主题共享历史额度。模型最多接纳五条消息，作用域保留上限为两条消息和三个计量单位。TLC 检查三种额度同时成立，逐主题对照完整历史，验证序号、淘汰缺口和恢复位置，覆盖主题历史被全部淘汰后的读取。单条过大拒绝、仅设置条数额度和异步唤醒由 Rust 测试验证。
+
 `verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。
 
 `verification/ExclusiveResources.tla` 检查三个实例竞争两个独占资源的过程。其中一个实例必须同时取得两项资源。模型允许启动、退役、在途工作、清理和恢复指令交错，最多产生两次清理故障。TLC 检查实例全程持有所声明的资源、清理失败时资源仍无法分配，以及恢复指令只清除它观察到的故障。
 
 `verification/ComponentRegistry.tla` 检查两个组件、两个装配位置和最多三次批量登记。登记、规划、准备、发布、退役及撤销可以交错。TLC 检查已准备、已发布和退役中的装配始终持有正确的登记身份。待提交的可用性报告和批次契约校验由 Rust 测试覆盖。
 
-`verification/TaskActivation.tla` 含三个候选、两个任务名额，以及最多两次修订变更。模型将发布、发出启动信号和任务准入分开，检查候选共用额度、任务只在所属实例生效后进入运行，以及任务退出前组件不能回收。模型还检查一个实例的回收独立于其他候选持有的任务名额。GitHub Actions 使用 `verification/check.sh` 执行八个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/TaskActivation.tla` 含三个候选、两个任务名额，以及最多两次修订变更。模型将发布、发出启动信号和任务准入分开，检查候选共用额度、任务只在所属实例生效后进入运行，以及任务退出前组件不能回收。模型还检查一个实例的回收独立于其他候选持有的任务名额。GitHub Actions 使用 `verification/check.sh` 执行九个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 
