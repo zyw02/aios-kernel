@@ -65,6 +65,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K50 | 异步启动挂起后依赖被提前释放，或中断时遗漏已登记的清理及独占资源故障 | 每次轮询先验证启动资格。私有准备保持依赖和名额，Future 析构先于任务与组件清理，捕获的析构错误纳入已有的独占资源保护 | `async_native_startup_uses_private_dependencies_and_typed_configuration` 和 `suspended_async_startup_disposes_its_future_before_private_cleanup` |
 | K51 | 失效的异步候选一直挂起，耗尽装配名额或独占资源 | 使用同一个状态锁核验候选资格、保存当前执行器唤醒句柄，以及撤下失效候选的等待。作用域关闭、修订推进和目标可用性变化在锁外唤醒 | TLA+ `InvalidStartupReleases`，以及 `availability_changes_during_async_startup_poll_still_schedule_cleanup` 等 Rust 回归用例 |
 | K52 | 等待异步替代服务就绪或取消时，故障服务仍可接纳调用或重新可见 | 先应用可用性并撤回故障分支，再等待私有启动。撤回生效后不随候选撤销。重试校验快照并按最新可用性重新解析依赖 | `async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement` |
+| K53 | 宿主低估新旧实例共存需要的名额，或把预览的容量当成已获得的名额 | 预览显示额外实例需求及观测到的额度。实际准备和提交各自检查当时用量。回收归还额度后，仍在有效修订上的预览可以使用 | `previews_match_instance_changes_without_starting_or_reserving_components` 和 `preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision` |
 
 ## 形式化检查及范围
 

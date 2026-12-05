@@ -6,11 +6,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, AvailabilityError, CallContext, CallError, CleanupFailure, CommitError,
-    ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch, Kernel,
-    KernelBuilder, Manifest, OpenScopeError, PreparationCancellation, PrepareError, ReconcileError,
-    RestartReason, ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId,
-    ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    AssemblyError, AvailabilityError, CallContext, CallError, CapacityBlocker, CleanupFailure,
+    CommitError, ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch,
+    Kernel, KernelBuilder, Manifest, OpenScopeError, PreparationCancellation, PrepareError,
+    ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service,
+    ServiceId, ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason,
+    UnregisterError,
 };
 
 struct Store;
@@ -4838,7 +4839,9 @@ fn previews_match_instance_changes_without_starting_or_reserving_components() {
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = starts.clone();
     let mut builder = KernelBuilder::new();
-    builder.scope_preparation_limit(NonZeroUsize::MIN);
+    builder
+        .scope_preparation_limit(NonZeroUsize::MIN)
+        .preparation_limit(NonZeroUsize::MIN);
     for id in ["base", "old"] {
         builder.register(Manifest::new(id), |_| Ok(())).unwrap();
     }
@@ -4861,6 +4864,20 @@ fn previews_match_instance_changes_without_starting_or_reserving_components() {
     assert_eq!(preview.scope(), "scope");
     assert_eq!(preview.base_revision(), 1);
     assert_eq!(preview.plan().startup_order(), &["base", "new"]);
+    let capacity = preview.capacity();
+    assert_eq!(capacity.new_instances, 1);
+    assert_eq!(capacity.scope_instances.in_use, 2);
+    assert_eq!(capacity.scope_instances.remaining(), None);
+    assert_eq!(capacity.kernel_instances, None);
+    assert_eq!(capacity.scope_preparations.in_use, 1);
+    assert_eq!(capacity.kernel_preparations.remaining(), Some(0));
+    assert_eq!(
+        capacity.blockers().collect::<Vec<_>>(),
+        [
+            CapacityBlocker::ScopePreparations,
+            CapacityBlocker::KernelPreparations
+        ]
+    );
     assert_eq!(
         preview.changes(),
         [
@@ -4893,6 +4910,127 @@ fn previews_match_instance_changes_without_starting_or_reserving_components() {
         Err(PrepareError::StaleRegistry)
     ));
     assert_eq!(starts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let mut builder = KernelBuilder::new();
+    builder.kernel_instance_limit(NonZeroUsize::new(3).unwrap());
+    for component in ["old", "other", "extra"] {
+        builder
+            .register(Manifest::new(component), |_| Ok(()))
+            .unwrap();
+    }
+    builder
+        .register(Manifest::new("replacement"), move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .open_scope(
+            "compact",
+            ScopeLimits {
+                component_instances: NonZeroUsize::new(2),
+                retired_assemblies: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    let old = [ComponentSelection::new("old")];
+    let empty = kernel.registry("compact").unwrap();
+    let first = kernel.preview_configured_at(&empty, &old).unwrap();
+    assert_eq!(first.capacity().scope_retirements, None);
+    assert_eq!(kernel.commit(kernel.prepare_preview(first).unwrap()), Ok(1));
+    assert_eq!(
+        kernel.commit(kernel.prepare("other", &["other"]).unwrap()),
+        Ok(1)
+    );
+
+    let selected = [ComponentSelection::new("replacement")];
+    let before = kernel.registry("compact").unwrap();
+    let fits = kernel.preview_configured_at(&before, &selected).unwrap();
+    assert_eq!(fits.capacity().new_instances, 1);
+    assert_eq!(
+        fits.capacity().kernel_instances.unwrap().remaining(),
+        Some(1)
+    );
+    assert!(fits.capacity().blockers().next().is_none());
+
+    let other = kernel.prepare("other", &["other", "extra"]).unwrap();
+    let blocked = kernel.preview_configured_at(&before, &selected).unwrap();
+    assert_eq!(blocked.capacity().scope_instances.remaining(), Some(1));
+    assert_eq!(blocked.capacity().kernel_instances.unwrap().in_use, 3);
+    assert_eq!(
+        blocked.capacity().blockers().collect::<Vec<_>>(),
+        [CapacityBlocker::KernelInstances]
+    );
+    assert!(matches!(
+        kernel.prepare_preview(fits),
+        Err(PrepareError::KernelInstanceLimit {
+            limit: 3,
+            requested: 1
+        })
+    ));
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        1
+    );
+    drop(other);
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(blocked).unwrap()),
+        Ok(2)
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+    let current = kernel.registry("compact").unwrap();
+    let needs_replacement = kernel.preview_configured_at(&current, &old).unwrap();
+    assert_eq!(needs_replacement.capacity().scope_instances.in_use, 2);
+    assert_eq!(
+        needs_replacement
+            .capacity()
+            .scope_retirements
+            .unwrap()
+            .in_use,
+        1
+    );
+    assert_eq!(
+        needs_replacement.capacity().blockers().collect::<Vec<_>>(),
+        [
+            CapacityBlocker::ScopeInstances,
+            CapacityBlocker::KernelInstances,
+            CapacityBlocker::ScopeRetirements
+        ]
+    );
+    let retain_only = kernel.preview_configured_at(&current, &selected).unwrap();
+    assert_eq!(retain_only.capacity().new_instances, 0);
+    assert_eq!(
+        retain_only.capacity().blockers().collect::<Vec<_>>(),
+        [CapacityBlocker::ScopeRetirements]
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(retain_only).unwrap()),
+        Err(CommitError::RetirementBacklog {
+            pending: 1,
+            limit: 1
+        })
+    );
+    assert_eq!(
+        kernel
+            .collect_scope_retired("compact", Duration::ZERO)
+            .unwrap()
+            .pending,
+        0
+    );
+    assert_eq!(kernel.status("compact").revision, 2);
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(needs_replacement).unwrap()),
+        Ok(3)
+    );
 }
 
 #[test]
@@ -5046,6 +5184,7 @@ fn configured_updates_rebuild_only_the_changed_branch_in_one_scope() {
 
     let changed = select("terminal");
     let preview = kernel.preview_configured_at(&first, &changed).unwrap();
+    assert_eq!(preview.capacity().new_instances, 2);
     assert_eq!(
         preview.changes(),
         [

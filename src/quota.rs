@@ -61,6 +61,10 @@ impl Quota {
         self.in_use.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.get()
+    }
+
     pub(crate) fn acquire<E>(self: &Arc<Self>, full: impl FnOnce(usize) -> E) -> Result<Permit, E> {
         self.acquire_units(1, full)
     }
@@ -70,7 +74,7 @@ impl Quota {
         units: usize,
         full: impl FnOnce(usize) -> E,
     ) -> Result<Permit, E> {
-        let limit = self.limit.get();
+        let limit = self.limit();
         if units != 0 {
             self.in_use
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_use| {

@@ -1125,7 +1125,7 @@ impl Kernel {
         selected: &[ComponentSelection<'_>],
     ) -> Result<AssemblyPreview, PrepareError> {
         let selection = Self::resolve_selection(&self.registered_components(), selected)?;
-        let (availability, changes) = {
+        let (availability, changes, capacity) = {
             let state = self.state.lock().expect("kernel state");
             let scope = state
                 .scopes
@@ -1136,9 +1136,42 @@ impl Kernel {
             if let Some(id) = scope.unavailable(&selection.plan) {
                 return Err(PrepareError::Unavailable(id));
             }
+            let changes = scope.changes(&selection);
+            let capacity = AssemblyCapacity {
+                new_instances: changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(
+                            change,
+                            ComponentChange::Start(_) | ComponentChange::Restart { .. }
+                        )
+                    })
+                    .count(),
+                scope_instances: CapacityUsage {
+                    in_use: scope.instance_quota.in_use(),
+                    limit: scope.limits.component_instances.map(NonZeroUsize::get),
+                },
+                kernel_instances: self.instance_quota.as_ref().map(|quota| CapacityUsage {
+                    in_use: quota.in_use(),
+                    limit: Some(quota.limit()),
+                }),
+                scope_preparations: CapacityUsage {
+                    in_use: scope.preparing,
+                    limit: Some(scope.limits.preparations.get()),
+                },
+                kernel_preparations: CapacityUsage {
+                    in_use: state.preparing,
+                    limit: Some(self.preparation_limit),
+                },
+                scope_retirements: scope.active.as_ref().map(|_| CapacityUsage {
+                    in_use: scope.retired.len(),
+                    limit: Some(scope.limits.retired_assemblies.get()),
+                }),
+            };
             (
                 scope.availability.capture(selection.plan.startup_order()),
-                scope.changes(&selection),
+                changes,
+                capacity,
             )
         };
         Ok(AssemblyPreview {
@@ -1154,6 +1187,7 @@ impl Kernel {
                 .collect(),
             availability,
             changes,
+            capacity,
         })
     }
 
@@ -2226,6 +2260,7 @@ pub struct AssemblyPreview {
     registrations: BTreeMap<&'static str, FactoryRegistration>,
     availability: AvailabilityBasis,
     changes: Vec<ComponentChange>,
+    capacity: AssemblyCapacity,
 }
 
 impl AssemblyPreview {
@@ -2246,6 +2281,81 @@ impl AssemblyPreview {
     pub fn changes(&self) -> &[ComponentChange] {
         &self.changes
     }
+
+    /// Capacity observed while previewing this selection. It reserves nothing,
+    /// and concurrent work can change usage without advancing the revision.
+    /// Preparation and commit independently enforce the current limits.
+    pub fn capacity(&self) -> AssemblyCapacity {
+        self.capacity
+    }
+}
+
+/// Usage and configured limit observed for one assembly resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CapacityUsage {
+    pub in_use: usize,
+    /// `None` means this resource has no configured limit.
+    pub limit: Option<usize>,
+}
+
+impl CapacityUsage {
+    /// Unallocated units under the configured limit, if any.
+    pub fn remaining(&self) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_sub(self.in_use))
+    }
+
+    fn fits(&self, units: usize) -> bool {
+        self.remaining().is_none_or(|remaining| units <= remaining)
+    }
+}
+
+/// The instance demand and capacity observed for one assembly preview.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AssemblyCapacity {
+    /// Instances to start or restart before publication. Removed instances
+    /// may still occupy slots during preparation and retirement.
+    pub new_instances: usize,
+    pub scope_instances: CapacityUsage,
+    /// Only tracked when a kernel-wide instance limit is configured.
+    pub kernel_instances: Option<CapacityUsage>,
+    pub scope_preparations: CapacityUsage,
+    pub kernel_preparations: CapacityUsage,
+    /// A commit needs one retirement slot if it replaces an active assembly.
+    pub scope_retirements: Option<CapacityUsage>,
+}
+
+impl AssemblyCapacity {
+    /// Capacity blockers at observation time. This can report several limits
+    /// even though a preparation or commit returns the first error it meets.
+    pub fn blockers(self) -> impl Iterator<Item = CapacityBlocker> {
+        [
+            (!self.scope_preparations.fits(1)).then_some(CapacityBlocker::ScopePreparations),
+            (!self.kernel_preparations.fits(1)).then_some(CapacityBlocker::KernelPreparations),
+            (!self.scope_instances.fits(self.new_instances))
+                .then_some(CapacityBlocker::ScopeInstances),
+            self.kernel_instances
+                .filter(|usage| !usage.fits(self.new_instances))
+                .map(|_| CapacityBlocker::KernelInstances),
+            self.scope_retirements
+                .filter(|usage| !usage.fits(1))
+                .map(|_| CapacityBlocker::ScopeRetirements),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// A capacity limit that would prevent preparation or publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CapacityBlocker {
+    ScopePreparations,
+    KernelPreparations,
+    ScopeInstances,
+    KernelInstances,
+    ScopeRetirements,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

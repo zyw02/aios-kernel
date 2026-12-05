@@ -106,6 +106,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let detailed = [journal, ComponentSelection::new("details")];
         let before = kernel.registry("local").expect("assembled scope");
         let preview = kernel.preview_configured_at(&before, &detailed)?;
+        let capacity = preview.capacity();
+        assert_eq!(capacity.new_instances, 1);
+        assert_eq!(capacity.scope_instances.in_use, 2);
+        assert!(capacity.blockers().next().is_none());
         use aios_kernel::ComponentChange;
         assert_eq!(
             preview.changes(),
