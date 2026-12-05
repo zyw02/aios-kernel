@@ -58,6 +58,8 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K43 | 后台任务取消异步操作时提前归还调用额度或释放回调仍借用的依赖 | 首次轮询校验任务实例与额度。回调 Future 结束或析构完成后归还调用额度。跨修订持有原视图，过期任务的新操作拒绝进入 | `dropping_a_task_service_future_retains_its_view_and_quota_through_destruction` 和 `TaskContext::with_services_async` 的编译失败用例 |
 | K44 | 宿主漏算旧组合仍占用的额度，或把清除历史中的作用域视为已关闭 | 用量查询读取现行及退役组合，并报告作用域阶段。消息从总线移交清理后，用量显示清理阶段，作用域继续占用名额直至清理完成 | 异步调用退役、独立作用域配置、消息字节预算及作用域并行清理的 Rust 测试 |
 | K45 | 空作用域尚无提交修订时无法校验运维指令，或旧回收指令作用于同名的新产品作用域 | 显式空作用域返回带作用域身份的修订零快照。按快照回收绑定作用域身份，并允许回收同一作用域后续修订产生的退役工作 | `explicit_empty_scopes_allow_guarded_control_before_the_first_commit` |
+| K46 | 共享执行器提前运行私有任务，或退役后任务仍挂起并占用旧依赖 | 只在发布后交付任务。取消标记与执行器唤醒登记使用同一任务锁，唤醒在状态锁外执行。内核在 Future 析构完成前保留任务与依赖 | `asynchronous_tasks_dispatch_after_commit_and_drain_on_the_host_executor` |
+| K47 | 执行器丢弃关键任务，或任务轮询失败后服务仍保持可用 | 活跃任务的意外析构、回调错误及轮询 panic 通过任务失败路径回报。按原实例身份撤回需要该任务的服务 | `executor_loss_and_poll_panics_withdraw_only_the_critical_async_task_owner` |
 
 ## 形式化检查及范围
 

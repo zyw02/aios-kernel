@@ -145,6 +145,41 @@ impl StartContext<'_> {
             .add(self.task_pool, &self.events.owner, name, true, task)
     }
 
+    /// Reserve an asynchronous task for dispatch after this instance commits.
+    /// It uses the host's executor and the normal background task quota.
+    pub fn spawn_on_activation_async(
+        &mut self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> ServiceFuture<'scope, StartResult>
+        + Send
+        + 'static,
+    ) -> Result<(), CallError> {
+        self.pending_tasks.add_async(
+            self.task_pool,
+            &self.events.owner,
+            name,
+            false,
+            Box::new(task),
+        )
+    }
+
+    /// Reserve an asynchronous activation task that determines availability.
+    pub fn spawn_critical_on_activation_async(
+        &mut self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> ServiceFuture<'scope, StartResult>
+        + Send
+        + 'static,
+    ) -> Result<(), CallError> {
+        self.pending_tasks.add_async(
+            self.task_pool,
+            &self.events.owner,
+            name,
+            true,
+            Box::new(task),
+        )
+    }
+
     pub fn with_dependency<S: Service, R>(
         &self,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
@@ -378,6 +413,34 @@ impl<'view> CallContext<'view> {
         };
         generation.spawn_task(self.owner.id, name, true, task)
     }
+
+    /// Start an owned task on the host's asynchronous executor.
+    pub fn spawn_task_async(
+        &self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> ServiceFuture<'scope, StartResult>
+        + Send
+        + 'static,
+    ) -> Result<(), CallError> {
+        let ServiceAccess::Committed(generation) = self.access else {
+            return Err(CallError::TaskOutsideCall);
+        };
+        generation.spawn_async_task(self.owner.id, name, false, Box::new(task))
+    }
+
+    /// Start an asynchronous task that determines this instance's availability.
+    pub fn spawn_critical_task_async(
+        &self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> ServiceFuture<'scope, StartResult>
+        + Send
+        + 'static,
+    ) -> Result<(), CallError> {
+        let ServiceAccess::Committed(generation) = self.access else {
+            return Err(CallError::TaskOutsideCall);
+        };
+        generation.spawn_async_task(self.owner.id, name, true, Box::new(task))
+    }
 }
 
 /// A declared group's member borrowed from the current service view.
@@ -528,6 +591,7 @@ pub enum CallError {
     ScopeCallLimit(usize),
     KernelCallLimit(usize),
     TaskOutsideCall,
+    AsyncTaskExecutorUnavailable,
     TaskLimit(usize),
     KernelTaskLimit(usize),
     TaskStart(String),
@@ -570,6 +634,9 @@ impl fmt::Display for CallError {
             }
             Self::TaskOutsideCall => {
                 f.write_str("background work requires a committed service call")
+            }
+            Self::AsyncTaskExecutorUnavailable => {
+                f.write_str("the host did not configure an asynchronous task executor")
             }
             Self::TaskLimit(limit) => {
                 write!(f, "the scope reached its background task limit of {limit}")

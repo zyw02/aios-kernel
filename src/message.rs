@@ -459,6 +459,12 @@ impl EventWaits {
 #[derive(Default)]
 pub(crate) struct WakeBatch(Vec<Waker>);
 
+impl WakeBatch {
+    pub(crate) fn push(&mut self, waker: Waker) {
+        self.0.push(waker);
+    }
+}
+
 impl Drop for WakeBatch {
     fn drop(&mut self) {
         for waker in self.0.drain(..) {

@@ -15,13 +15,16 @@ use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
 use crate::quota::{Permit, Quota, ScopeLimits};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
-use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
+use crate::task::{
+    AsyncTask, AsyncTaskExecutor, InstanceId, PendingTasks, TaskOwner, TaskPool, TaskTicket,
+};
 use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
     EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
-    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
-    ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskContext, UnregisterError,
+    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceFuture,
+    ServiceHandle, ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskContext,
+    UnregisterError,
 };
 
 struct ResolvedSelection {
@@ -71,6 +74,7 @@ pub struct KernelBuilder {
     default_scope_limits: ScopeLimits,
     kernel_call_limit: Option<NonZeroUsize>,
     kernel_task_limit: Option<NonZeroUsize>,
+    async_task_executor: Option<Arc<AsyncTaskExecutor>>,
     scope_limit: Option<NonZeroUsize>,
     preparation_limit: Option<NonZeroUsize>,
 }
@@ -176,6 +180,18 @@ impl KernelBuilder {
         self
     }
 
+    /// Dispatch managed asynchronous work to the host's executor. Dispatch
+    /// runs outside runtime locks and may immediately poll the task. Dispatch
+    /// should return promptly and leave pending work to the executor. An
+    /// executor that cannot keep the task must drop it to release its slot.
+    pub fn async_task_executor(
+        &mut self,
+        dispatch: impl Fn(ServiceFuture<'static, ()>) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.async_task_executor = Some(Arc::new(dispatch));
+        self
+    }
+
     pub fn build(self) -> Kernel {
         Kernel {
             components: RwLock::new(Arc::new(self.components)),
@@ -186,6 +202,7 @@ impl KernelBuilder {
             state: Arc::new(Mutex::new(State {
                 default_scope_limits: self.default_scope_limits,
                 task_quota: self.kernel_task_limit.map(Quota::new),
+                async_task_executor: self.async_task_executor,
                 call_quota: self.kernel_call_limit.map(Quota::new),
                 scopes: BTreeMap::new(),
                 preparing: 0,
@@ -209,6 +226,7 @@ pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
     default_scope_limits: ScopeLimits,
     task_quota: Option<Arc<Quota>>,
+    async_task_executor: Option<Arc<AsyncTaskExecutor>>,
     call_quota: Option<Arc<Quota>>,
     preparing: usize,
     pub(crate) events_changed: Arc<Condvar>,
@@ -217,16 +235,18 @@ pub(crate) struct State {
 impl State {
     fn scope_or_insert(&mut self, name: &str, limit: usize) -> Result<&mut Scope, PrepareError> {
         let full = self.scopes.len() == limit;
-        let scope =
-            match self.scopes.entry(name.to_owned()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(
-                    Scope::new(self.default_scope_limits, self.task_quota.clone(), false),
-                ),
-                std::collections::btree_map::Entry::Vacant(_) => {
-                    return Err(PrepareError::ScopeLimit(limit));
-                }
-            };
+        let scope = match self.scopes.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(Scope::new(
+                self.default_scope_limits,
+                self.task_quota.clone(),
+                self.async_task_executor.clone(),
+                false,
+            )),
+            std::collections::btree_map::Entry::Vacant(_) => {
+                return Err(PrepareError::ScopeLimit(limit));
+            }
+        };
         Ok(scope)
     }
 
@@ -298,7 +318,7 @@ impl State {
         wakes: &mut WakeBatch,
     ) {
         if let Some(scope) = self.scopes.get_mut(name)
-            && scope.withdraw_failed_instance(name, owner, failure)
+            && scope.withdraw_failed_instance(name, owner, failure, wakes)
         {
             scope.event_waits.wake_revision(wakes);
             self.events_changed.notify_all();
@@ -330,6 +350,7 @@ impl Scope {
     fn new(
         limits: ScopeLimits,
         kernel_task_quota: Option<Arc<Quota>>,
+        async_task_executor: Option<Arc<AsyncTaskExecutor>>,
         explicitly_opened: bool,
     ) -> Self {
         Self {
@@ -349,6 +370,7 @@ impl Scope {
             task_pool: Arc::new(TaskPool::new(
                 limits.background_tasks.get(),
                 kernel_task_quota,
+                async_task_executor,
             )),
             call_quota: limits.concurrent_calls.map(Quota::new),
             messages: Messages::new(MessageLimits {
@@ -402,11 +424,11 @@ impl Scope {
         incarnation.ptr_eq(&Arc::downgrade(&self.identity))
     }
 
-    fn close(&mut self) -> ScopeClosure {
+    fn close(&mut self, wakes: &mut WakeBatch) -> ScopeClosure {
         if self.phase == ScopePhase::Open {
             self.phase = ScopePhase::Closing;
             if let Some(active) = self.active.take() {
-                self.retired.push(Retirement::new(active, None));
+                self.retired.push(Retirement::new(active, None, wakes));
             }
         }
         ScopeClosure::Draining {
@@ -648,13 +670,14 @@ impl Scope {
         scope: &str,
         available: BTreeSet<&'static str>,
         catalog: &Catalog,
+        wakes: &mut WakeBatch,
     ) -> Option<bool> {
         let withdrawn = if let Some(generation) = &self.active {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(|id| available.contains(id), &activity);
             if !withdrawn.is_empty() {
                 self.revision().checked_add(1)?;
-                generation.withdraw(&mut activity, &withdrawn);
+                generation.withdraw(&mut activity, &withdrawn, wakes);
             }
             withdrawn
         } else {
@@ -663,7 +686,7 @@ impl Scope {
         for generation in self.retired.iter().map(|retired| &retired.generation) {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(|id| available.contains(id), &activity);
-            generation.withdraw(&mut activity, &withdrawn);
+            generation.withdraw(&mut activity, &withdrawn, wakes);
         }
         self.availability.record(available, catalog);
         if withdrawn.is_empty() {
@@ -685,18 +708,19 @@ impl Scope {
         name: &str,
         owner: &Arc<TaskOwner>,
         failure: TaskFailure,
+        wakes: &mut WakeBatch,
     ) -> bool {
         let withdrawn = self.active.as_ref().map_or_else(Vec::new, |generation| {
-            generation.withdraw_failed_instance(owner)
+            generation.withdraw_failed_instance(owner, wakes)
         });
         for retirement in &self.retired {
-            retirement.generation.withdraw_failed_instance(owner);
+            retirement.generation.withdraw_failed_instance(owner, wakes);
         }
         if withdrawn.is_empty() {
             return false;
         }
         let Some(revision) = self.revision().checked_add(1) else {
-            self.close();
+            self.close(wakes);
             return true;
         };
         self.record(CommitEvent {
@@ -846,7 +870,7 @@ impl Kernel {
         let catalog = self.catalog();
         let available = Self::available_components(&catalog, available);
         let changed = scope
-            .observe(&observation.scope, available, &catalog)
+            .observe(&observation.scope, available, &catalog, &mut wakes)
             .ok_or(AvailabilityError::RevisionExhausted)?;
         scope.observations_applied = observation.sequence;
         let status = scope.status();
@@ -1185,7 +1209,7 @@ impl Kernel {
                     let catalog = self.catalog();
                     let usable = Self::available_components(&catalog, available);
                     let changed = current_scope
-                        .observe(scope, usable, &catalog)
+                        .observe(scope, usable, &catalog, &mut wakes)
                         .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
                     current_scope.observations_applied = current_scope.observations_issued;
                     if changed {
@@ -1422,7 +1446,7 @@ impl Kernel {
         if let Some(previous) = scope_state.active.replace(generation.clone()) {
             scope_state
                 .retired
-                .push(Retirement::new(previous, Some(generation)));
+                .push(Retirement::new(previous, Some(generation), &mut wakes));
         }
         scope_state.record(CommitEvent {
             scope,
@@ -1469,7 +1493,12 @@ impl Kernel {
         if state.scopes.len() == self.scope_limit {
             return Err(OpenScopeError::ScopeLimit(self.scope_limit));
         }
-        let scope = Scope::new(limits, state.task_quota.clone(), true);
+        let scope = Scope::new(
+            limits,
+            state.task_quota.clone(),
+            state.async_task_executor.clone(),
+            true,
+        );
         state.scopes.insert(name.to_owned(), scope);
         Ok(())
     }
@@ -1506,7 +1535,7 @@ impl Kernel {
         let Some(scope) = state.scopes.get_mut(name) else {
             return ScopeClosure::Closed;
         };
-        let report = scope.close();
+        let report = scope.close(&mut wakes);
         scope.event_waits.wake_all(&mut wakes);
         state.events_changed.notify_all();
         report
@@ -1525,7 +1554,7 @@ impl Kernel {
             .get_mut(&snapshot.scope)
             .filter(|scope| scope.matches_registry(snapshot))
             .ok_or(StaleRegistry)?;
-        let report = scope.close();
+        let report = scope.close(&mut wakes);
         scope.event_waits.wake_all(&mut wakes);
         state.events_changed.notify_all();
         Ok(report)
@@ -1817,7 +1846,7 @@ impl Drop for Kernel {
                 generation.gate.close();
                 generation
                     .task_pool
-                    .cancel(generation.owners.values().map(Arc::as_ref));
+                    .cancel(generation.owners.values().map(Arc::as_ref), &mut wakes);
             }
             scope.event_waits.wake_all(&mut wakes);
         }
@@ -1985,7 +2014,11 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn new(generation: Arc<Generation>, replacement: Option<&Generation>) -> Self {
+    fn new(
+        generation: Arc<Generation>,
+        replacement: Option<&Generation>,
+        wakes: &mut WakeBatch,
+    ) -> Self {
         generation.gate.close();
         let removed: Vec<_> = generation
             .owners
@@ -1997,7 +2030,7 @@ impl Retirement {
             })
             .map(|(_, owner)| owner.as_ref())
             .collect();
-        generation.task_pool.cancel(removed.iter().copied());
+        generation.task_pool.cancel(removed.iter().copied(), wakes);
         let owners = removed.into_iter().map(|owner| owner.id).collect();
         Self { generation, owners }
     }
@@ -2028,13 +2061,22 @@ impl Generation {
             .collect()
     }
 
-    fn withdraw(&self, activity: &mut Activity, components: &[&'static str]) {
+    fn withdraw(
+        &self,
+        activity: &mut Activity,
+        components: &[&'static str],
+        wakes: &mut WakeBatch,
+    ) {
         activity.withdrawn.extend(components.iter().copied());
         self.task_pool
-            .cancel(components.iter().map(|id| self.owners[id].as_ref()));
+            .cancel(components.iter().map(|id| self.owners[id].as_ref()), wakes);
     }
 
-    fn withdraw_failed_instance(&self, owner: &Arc<TaskOwner>) -> Vec<&'static str> {
+    fn withdraw_failed_instance(
+        &self,
+        owner: &Arc<TaskOwner>,
+        wakes: &mut WakeBatch,
+    ) -> Vec<&'static str> {
         let component = owner.id.component;
         if !self
             .owners
@@ -2046,7 +2088,7 @@ impl Generation {
         let mut activity = self.gate.state.lock().expect("call gate");
         let withdrawn = self.new_withdrawals(|id| id != component, &activity);
         if !withdrawn.is_empty() {
-            self.withdraw(&mut activity, &withdrawn);
+            self.withdraw(&mut activity, &withdrawn, wakes);
         }
         withdrawn
     }
@@ -2088,22 +2130,40 @@ impl Generation {
         critical: bool,
         task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
-        let (ticket, pinned) = {
-            let activity = self.gate.state.lock().expect("call gate");
-            activity.check_open(component)?;
-            let ticket = self
-                .task_pool
-                .add(&self.owners[component], name, critical)?;
-            let resources = self.resources.lock().expect("assembly resources");
-            (
-                ticket,
-                resources
-                    .as_ref()
-                    .expect("open resources")
-                    .pin(&self.plan, component),
-            )
-        };
+        let (ticket, pinned) = self.reserve_task(component, name, critical)?;
         ticket.spawn(pinned, task)
+    }
+
+    pub(crate) fn spawn_async_task(
+        &self,
+        component: &'static str,
+        name: &str,
+        critical: bool,
+        task: AsyncTask,
+    ) -> Result<(), CallError> {
+        self.task_pool.require_async_executor()?;
+        let (ticket, pinned) = self.reserve_task(component, name, critical)?;
+        ticket.dispatch_async(pinned, task);
+        Ok(())
+    }
+
+    fn reserve_task(
+        &self,
+        component: &'static str,
+        name: &str,
+        critical: bool,
+    ) -> Result<(TaskTicket, Resources), CallError> {
+        let activity = self.gate.state.lock().expect("call gate");
+        activity.check_open(component)?;
+        let ticket = self
+            .task_pool
+            .add(&self.owners[component], name, critical)?;
+        let resources = self.resources.lock().expect("assembly resources");
+        let pinned = resources
+            .as_ref()
+            .expect("open resources")
+            .pin(&self.plan, component);
+        Ok((ticket, pinned))
     }
 
     fn retained(&self, owners: &BTreeSet<InstanceId>) -> Vec<&'static str> {
@@ -2127,7 +2187,9 @@ impl Generation {
     }
 }
 
-pub(crate) fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
+pub(crate) fn run_component<T>(
+    run: impl FnOnce() -> Result<T, crate::ComponentError>,
+) -> Result<T, String> {
     match catch_unwind(AssertUnwindSafe(|| {
         run().map_err(|error| error.to_string())
     })) {

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -59,23 +61,39 @@ pub(crate) struct TaskPool {
     changed: Condvar,
     limit: usize,
     kernel_quota: Option<Arc<Quota>>,
+    async_executor: Option<Arc<AsyncTaskExecutor>>,
+}
+
+pub(crate) type AsyncTaskExecutor = dyn Fn(ServiceFuture<'static, ()>) + Send + Sync;
+pub(crate) type AsyncTask =
+    Box<dyn for<'scope> FnOnce(TaskContext<'scope>) -> ServiceFuture<'scope, StartResult> + Send>;
+
+struct TaskEntry {
+    owner: Arc<TaskOwner>,
+    info: TaskInfo,
+    waker: Option<Waker>,
 }
 
 #[derive(Default)]
 struct TaskState {
     next: u64,
-    tasks: BTreeMap<u64, (InstanceId, TaskInfo)>,
+    tasks: BTreeMap<u64, TaskEntry>,
     failures: VecDeque<(InstanceId, TaskFailure)>,
     omitted: BTreeMap<InstanceId, usize>,
 }
 
 impl TaskPool {
-    pub(crate) fn new(limit: usize, kernel_quota: Option<Arc<Quota>>) -> Self {
+    pub(crate) fn new(
+        limit: usize,
+        kernel_quota: Option<Arc<Quota>>,
+        async_executor: Option<Arc<AsyncTaskExecutor>>,
+    ) -> Self {
         Self {
             state: Mutex::new(TaskState::default()),
             changed: Condvar::new(),
             limit,
             kernel_quota,
+            async_executor,
         }
     }
 
@@ -108,14 +126,15 @@ impl TaskPool {
         state.next = id;
         state.tasks.insert(
             id,
-            (
-                owner.id,
-                TaskInfo {
+            TaskEntry {
+                owner: owner.clone(),
+                info: TaskInfo {
                     id,
                     component: owner.id.component,
                     name: name.to_owned(),
                 },
-            ),
+                waker: None,
+            },
         );
         Ok(TaskTicket {
             id,
@@ -127,10 +146,30 @@ impl TaskPool {
         })
     }
 
-    pub(crate) fn cancel<'a>(&self, owners: impl IntoIterator<Item = &'a TaskOwner>) {
-        let _state = self.state.lock().expect("task pool");
+    pub(crate) fn require_async_executor(&self) -> Result<(), CallError> {
+        self.async_executor
+            .as_ref()
+            .map(|_| ())
+            .ok_or(CallError::AsyncTaskExecutorUnavailable)
+    }
+
+    pub(crate) fn cancel<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a TaskOwner>,
+        wakes: &mut WakeBatch,
+    ) {
+        let mut state = self.state.lock().expect("task pool");
         for owner in owners {
             owner.cancelled.store(true, Ordering::Release);
+        }
+        for entry in state
+            .tasks
+            .values_mut()
+            .filter(|entry| entry.owner.is_cancelled())
+        {
+            if let Some(waker) = entry.waker.take() {
+                wakes.push(waker);
+            }
         }
         self.changed.notify_all();
     }
@@ -140,7 +179,7 @@ impl TaskPool {
             state
                 .tasks
                 .values()
-                .any(|(owner, _)| owners.contains(owner))
+                .any(|entry| owners.contains(&entry.owner.id))
         };
         let state = self.state.lock().expect("task pool");
         let (mut state, _) = self
@@ -156,8 +195,8 @@ impl TaskPool {
             .expect("task pool")
             .tasks
             .values()
-            .filter(|(owner, _)| owners.contains(owner))
-            .map(|(_, task)| task.clone())
+            .filter(|entry| owners.contains(&entry.owner.id))
+            .map(|entry| entry.info.clone())
             .collect()
     }
 
@@ -186,6 +225,8 @@ type Task = Box<dyn for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Sen
 #[derive(Default)]
 pub(crate) struct PendingTasks {
     queued: Vec<(Task, TaskTicket)>,
+    async_queued: Vec<(AsyncTask, TaskTicket)>,
+    async_ready: Vec<TaskLease<AsyncTask>>,
     published: Arc<OnceLock<bool>>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -204,16 +245,37 @@ impl PendingTasks {
         Ok(())
     }
 
+    pub(crate) fn add_async(
+        &mut self,
+        pool: &Arc<TaskPool>,
+        owner: &Arc<TaskOwner>,
+        name: &str,
+        critical: bool,
+        task: AsyncTask,
+    ) -> Result<(), CallError> {
+        pool.require_async_executor()?;
+        let ticket = pool.add(owner, name, critical)?;
+        self.async_queued.push((task, ticket));
+        Ok(())
+    }
+
     pub(crate) fn park(
         &mut self,
         resources: &Resources,
         plan: &Plan,
     ) -> Result<(), (&'static str, CallError)> {
+        for (task, ticket) in std::mem::take(&mut self.async_queued) {
+            self.async_ready.push(TaskLease {
+                task,
+                resources: resources.pin(plan, ticket.owner.id.component),
+                ticket,
+            });
+        }
         for (task, ticket) in std::mem::take(&mut self.queued) {
             let id = ticket.owner.id.component;
             let lease = TaskLease {
                 task,
-                _resources: resources.pin(plan, id),
+                resources: resources.pin(plan, id),
                 ticket,
             };
             let published = self.published.clone();
@@ -232,6 +294,9 @@ impl PendingTasks {
     pub(crate) fn activate(&mut self) {
         self.published.set(true).expect("private task decision");
         self.workers.clear();
+        for lease in self.async_ready.drain(..) {
+            lease.ticket.dispatch_async(lease.resources, lease.task);
+        }
     }
 }
 
@@ -269,7 +334,7 @@ impl TaskTicket {
             && let Some(state) = self.owner.state.upgrade()
         {
             let task = self.pool.state.lock().expect("task pool").tasks[&self.id]
-                .1
+                .info
                 .clone();
             state
                 .lock()
@@ -286,6 +351,23 @@ impl TaskTicket {
         }
     }
 
+    fn register_poll(&self, waker: &Waker) -> bool {
+        let waker = waker.clone();
+        let mut state = self.pool.state.lock().expect("task pool");
+        if self.owner.is_cancelled() {
+            return false;
+        }
+        let previous = state
+            .tasks
+            .get_mut(&self.id)
+            .expect("registered task")
+            .waker
+            .replace(waker);
+        drop(state);
+        drop(previous);
+        true
+    }
+
     pub(crate) fn spawn(
         self,
         resources: Resources,
@@ -293,7 +375,7 @@ impl TaskTicket {
     ) -> Result<(), CallError> {
         let lease = TaskLease {
             task,
-            _resources: resources,
+            resources,
             ticket: self,
         };
         std::thread::Builder::new()
@@ -301,13 +383,33 @@ impl TaskTicket {
             .map_err(|error| CallError::TaskStart(error.to_string()))?;
         Ok(())
     }
+
+    pub(crate) fn dispatch_async(self, resources: Resources, task: AsyncTask) {
+        let executor = self
+            .pool
+            .async_executor
+            .clone()
+            .expect("async task executor");
+        let lease = AsyncTaskLease {
+            task: Some(task),
+            _resources: resources,
+            completion: AsyncTaskCompletion {
+                ticket: Some(self),
+                finished: false,
+            },
+        };
+        let _ = run_component(|| {
+            executor(Box::pin(lease.run()));
+            Ok(())
+        });
+    }
 }
 
 struct TaskLease<F> {
     // Keep the task reservation and its dependencies through callback disposal,
     // including when thread creation fails or a private assembly is discarded.
     task: F,
-    _resources: Resources,
+    resources: Resources,
     ticket: TaskTicket,
 }
 
@@ -315,7 +417,7 @@ impl<F: for<'scope> FnOnce(TaskContext<'scope>) -> StartResult> TaskLease<F> {
     fn run(self) {
         let Self {
             task,
-            _resources: resources,
+            resources,
             mut ticket,
         } = self;
         let mut wakes = WakeBatch::default();
@@ -326,10 +428,72 @@ impl<F: for<'scope> FnOnce(TaskContext<'scope>) -> StartResult> TaskLease<F> {
     }
 }
 
+struct AsyncTaskLease {
+    task: Option<AsyncTask>,
+    _resources: Resources,
+    completion: AsyncTaskCompletion,
+}
+
+impl AsyncTaskLease {
+    async fn run(mut self) {
+        let ticket = self.completion.ticket.as_ref().expect("dispatched task");
+        let mut callback = None;
+        let outcome = poll_fn(|cx| {
+            let step = run_component(|| {
+                if !ticket.register_poll(cx.waker()) {
+                    return Ok(Poll::Ready(()));
+                }
+                let future = callback.get_or_insert_with(|| {
+                    self.task.take().expect("unstarted task")(ticket.context())
+                });
+                match future.as_mut().poll(cx) {
+                    Poll::Pending => Ok(Poll::Pending),
+                    Poll::Ready(result) => result.map(Poll::Ready),
+                }
+            });
+            match step {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
+                Err(reason) => Poll::Ready(Err(reason)),
+            }
+        })
+        .await;
+        let disposal = run_component(|| {
+            drop(callback);
+            drop(self.task.take());
+            Ok(())
+        });
+        self.completion.finished = true;
+        self.completion
+            .ticket
+            .as_mut()
+            .expect("dispatched task")
+            .failure = outcome.and(disposal).err();
+    }
+}
+
+struct AsyncTaskCompletion {
+    ticket: Option<TaskTicket>,
+    finished: bool,
+}
+
+impl Drop for AsyncTaskCompletion {
+    fn drop(&mut self) {
+        let mut wakes = WakeBatch::default();
+        let mut ticket = self.ticket.take().expect("dispatched task");
+        if !self.finished && !ticket.owner.is_cancelled() {
+            ticket.failure = Some("executor dropped the task before completion".into());
+        }
+        ticket.report_critical_failure(&mut wakes);
+        drop(ticket);
+    }
+}
+
 impl Drop for TaskTicket {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().expect("task pool");
-        let (owner, task) = state.tasks.remove(&self.id).expect("registered task");
+        let TaskEntry { owner, info, waker } =
+            state.tasks.remove(&self.id).expect("registered task");
         if let Some(reason) = self.failure.take() {
             if state.failures.len() == self.pool.limit
                 && let Some((discarded, _)) = state.failures.pop_front()
@@ -339,10 +503,15 @@ impl Drop for TaskTicket {
             }
             state
                 .failures
-                .push_back((owner, TaskFailure { task, reason }));
+                .push_back((owner.id, TaskFailure { task: info, reason }));
         }
         drop(self.kernel_permit.take());
         self.pool.changed.notify_all();
+        drop(state);
+        let _ = run_component(|| {
+            drop(waker);
+            Ok(())
+        });
     }
 }
 

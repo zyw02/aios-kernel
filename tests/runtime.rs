@@ -1,16 +1,16 @@
 use std::future::{Future, pending, poll_fn};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CleanupFailure, CommitError,
-    ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch, KernelBuilder,
-    Manifest, OpenScopeError, PrepareError, ReconcileError, RestartReason, ScopeChange,
-    ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference,
-    StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch, Kernel,
+    KernelBuilder, Manifest, OpenScopeError, PrepareError, ReconcileError, RestartReason,
+    ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey,
+    ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -2468,6 +2468,248 @@ fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction
     assert_eq!(usage.in_flight_calls, 0);
     assert_eq!(usage.managed_tasks, 0);
     assert_eq!(current.call(|value, _| value.clone()).unwrap(), "new data");
+}
+
+#[test]
+fn asynchronous_tasks_dispatch_after_commit_and_drain_on_the_host_executor() {
+    struct TaskWake {
+        kernel: Weak<Kernel>,
+        wakes: AtomicUsize,
+    }
+    impl Wake for TaskWake {
+        fn wake(self: Arc<Self>) {
+            assert_eq!(self.kernel.upgrade().unwrap().status("product").revision, 2);
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Disposal<'service> {
+        borrowed: &'service str,
+        entered: mpsc::Sender<String>,
+        resume: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    impl Drop for Disposal<'_> {
+        fn drop(&mut self) {
+            self.entered.send(self.borrowed.into()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    }
+
+    let (submit, scheduled) = mpsc::channel();
+    let observed_kernel = Arc::new(Mutex::new(Weak::<Kernel>::new()));
+    let host_kernel = observed_kernel.clone();
+    let (disposing, disposed) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Arc::new(Mutex::new(release));
+    let host = std::thread::current().id();
+    let mut builder = KernelBuilder::new();
+    builder.async_task_executor(move |job| {
+        let kernel = host_kernel.lock().unwrap().upgrade().unwrap();
+        let revision = kernel.status("product").revision;
+        submit.send((revision, job)).unwrap();
+    });
+    register_store(&mut builder, "old", "old data");
+    register_store(&mut builder, "replacement", "new data");
+    builder
+        .register(Manifest::new("worker").requires::<Store>(1), move |ctx| {
+            let disposing = disposing.clone();
+            let release = release.clone();
+            ctx.spawn_on_activation_async("shared executor", move |task| {
+                assert_eq!(std::thread::current().id(), host);
+                Box::pin(async move {
+                    task.with_services_async(move |services| {
+                        Box::pin(async move {
+                            services
+                                .with_dependency_async::<Store, _>(move |store, _| {
+                                    Box::pin(async move {
+                                        let _disposal = Disposal {
+                                            borrowed: store,
+                                            entered: disposing,
+                                            resume: release,
+                                        };
+                                        pending::<()>().await;
+                                    })
+                                })
+                                .await
+                        })
+                    })
+                    .await??;
+                    Ok(())
+                })
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    *observed_kernel.lock().unwrap() = Arc::downgrade(&kernel);
+    kernel
+        .open_scope(
+            "product",
+            ScopeLimits {
+                background_tasks: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+
+    let selected = ["old", "worker"];
+    let abandoned = kernel.prepare("product", &selected).unwrap();
+    assert_eq!(kernel.scope_usage("product").unwrap().managed_tasks, 1);
+    assert!(scheduled.try_recv().is_err());
+    drop(abandoned);
+    assert_eq!(kernel.scope_usage("product").unwrap().managed_tasks, 0);
+    assert!(scheduled.try_recv().is_err());
+    kernel
+        .commit(kernel.prepare("product", &selected).unwrap())
+        .unwrap();
+
+    let (revision, mut running) = scheduled.try_recv().unwrap();
+    assert_eq!(revision, 1);
+    let wake = Arc::new(TaskWake {
+        kernel: Arc::downgrade(&kernel),
+        wakes: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(wake.clone());
+    assert!(
+        running
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let old = kernel.service::<Store>("product").unwrap();
+    assert_eq!(
+        old.call(|_, ctx| ctx.spawn_task("threaded", |_| Ok(()))),
+        Ok(Err(CallError::TaskLimit(1)))
+    );
+
+    kernel
+        .commit(kernel.prepare("product", &["replacement"]).unwrap())
+        .unwrap();
+    assert_eq!(wake.wakes.load(Ordering::Relaxed), 1);
+    let canceller = std::thread::spawn(move || {
+        assert!(
+            running
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    });
+    let timeout = Duration::from_secs(5);
+    assert_eq!(disposed.recv_timeout(timeout).unwrap(), "old data");
+    let usage = kernel.scope_usage("product").unwrap();
+    assert_eq!((usage.in_flight_calls, usage.managed_tasks), (1, 1));
+    let report = kernel
+        .collect_scope_retired("product", Duration::ZERO)
+        .unwrap();
+    assert_eq!(
+        report.pending_retirements[0].tasks[0].name,
+        "shared executor"
+    );
+
+    resume.send(()).unwrap();
+    canceller.join().unwrap();
+    let report = kernel.collect_scope_retired("product", timeout).unwrap();
+    assert_eq!(report.pending, 0);
+    assert!(report.cleaned[0].task_failures.is_empty());
+    let new = kernel.service::<Store>("product").unwrap();
+    assert_eq!(new.call(|store, _| store.clone()), Ok("new data".into()));
+    new.call(|_, ctx| {
+        ctx.spawn_task_async("live request", move |_| {
+            Box::pin(async move {
+                assert_eq!(std::thread::current().id(), host);
+                Ok(())
+            })
+        })
+    })
+    .unwrap()
+    .unwrap();
+    let (revision, mut live) = scheduled.try_recv().unwrap();
+    assert_eq!(revision, 2);
+    assert!(
+        live.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    assert_eq!(kernel.scope_usage("product").unwrap().managed_tasks, 0);
+}
+
+#[test]
+fn executor_loss_and_poll_panics_withdraw_only_the_critical_async_task_owner() {
+    let (submit, scheduled) = mpsc::channel();
+    let mut builder = KernelBuilder::new();
+    builder.async_task_executor(move |job| submit.send(job).unwrap());
+    register_store(&mut builder, "store", "ready");
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("healthy", &["store"]).unwrap())
+        .unwrap();
+    let healthy = kernel.service::<Store>("healthy").unwrap();
+
+    for (scope, failure) in [
+        (
+            "executor-drops",
+            "executor dropped the task before completion",
+        ),
+        (
+            "executor-aborts",
+            "executor dropped the task before completion",
+        ),
+        ("poll-panics", "component panicked: test async task panic"),
+    ] {
+        kernel
+            .commit(kernel.prepare(scope, &["store"]).unwrap())
+            .unwrap();
+        let (_, mut events) = kernel.subscribe(scope);
+        let handle = kernel.service::<Store>(scope).unwrap();
+        handle
+            .call(|_, ctx| {
+                ctx.spawn_critical_task_async("critical async", move |_| {
+                    Box::pin(async move {
+                        if scope == "poll-panics" {
+                            panic!("test async task panic");
+                        }
+                        pending().await
+                    })
+                })
+            })
+            .unwrap()
+            .unwrap();
+        let mut job = scheduled.try_recv().unwrap();
+        if scope == "poll-panics" {
+            assert!(
+                job.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            );
+        }
+        if scope == "executor-aborts" {
+            assert!(
+                job.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        drop(job);
+        assert_eq!(kernel.scope_usage(scope).unwrap().managed_tasks, 0);
+        assert_eq!(handle.call(|_, _| ()), Err(CallError::Withdrawn("store")));
+        let EventBatch::Events(events) = kernel.poll_events(&mut events).unwrap() else {
+            panic!("expected a critical task event");
+        };
+        let ScopeChange::CriticalTaskFailure {
+            failure: recorded,
+            withdrawn,
+        } = &events[0].change
+        else {
+            panic!("expected the critical task failure");
+        };
+        assert_eq!(recorded.reason, failure);
+        assert_eq!(withdrawn, &["store"]);
+        assert_eq!(healthy.call(|store, _| store.clone()), Ok("ready".into()));
+    }
 }
 
 #[test]
