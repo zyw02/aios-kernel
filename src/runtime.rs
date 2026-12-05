@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
+use crate::call_quota::{CallPermit, CallQuota};
 use crate::configuration::{Configuration, ConfigurationType, Configurations};
 use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
@@ -72,6 +73,8 @@ pub struct KernelBuilder {
     startup: BTreeMap<&'static str, Factory>,
     event_capacity: Option<NonZeroUsize>,
     message_capacity: Option<NonZeroUsize>,
+    kernel_call_limit: Option<NonZeroUsize>,
+    scope_call_limit: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
     retirement_limit: Option<NonZeroUsize>,
     scope_limit: Option<NonZeroUsize>,
@@ -141,6 +144,18 @@ impl KernelBuilder {
         self
     }
 
+    /// Limit concurrent top-level service calls across every scope.
+    pub fn kernel_call_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.kernel_call_limit = Some(limit);
+        self
+    }
+
+    /// Limit concurrent top-level service calls in each scope, across revisions.
+    pub fn scope_call_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.scope_call_limit = Some(limit);
+        self
+    }
+
     /// Maximum number of live background tasks per scope. Defaults to 64.
     pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.task_limit = Some(limit);
@@ -185,6 +200,8 @@ impl KernelBuilder {
             scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
                 message_capacity: self.message_capacity.map_or(32, NonZeroUsize::get),
+                call_quota: self.kernel_call_limit.map(CallQuota::new),
+                scope_call_limit: self.scope_call_limit,
                 scopes: BTreeMap::new(),
                 preparing: 0,
                 events_changed: Arc::new(Condvar::new()),
@@ -211,6 +228,8 @@ pub struct Kernel {
 pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
     message_capacity: usize,
+    call_quota: Option<Arc<CallQuota>>,
+    scope_call_limit: Option<NonZeroUsize>,
     preparing: usize,
     pub(crate) events_changed: Arc<Condvar>,
 }
@@ -221,7 +240,7 @@ impl State {
         let scope = match self.scopes.entry(name.to_owned()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) if !full => {
-                entry.insert(Scope::new(self.message_capacity))
+                entry.insert(Scope::new(self.message_capacity, self.scope_call_limit))
             }
             std::collections::btree_map::Entry::Vacant(_) => {
                 return Err(PrepareError::ScopeLimit(limit));
@@ -236,18 +255,19 @@ impl State {
         service: ServiceKey,
         expected: &Weak<Binding>,
     ) -> Result<Admission, CallError> {
-        let generation = self
-            .scopes
-            .get(scope)
-            .and_then(|scope| scope.active.as_ref())
-            .ok_or(CallError::Retired)?;
+        let scope = self.scopes.get(scope).ok_or(CallError::Retired)?;
+        let generation = scope.active.as_ref().ok_or(CallError::Retired)?;
         let binding = generation
             .bindings
             .get(&service)
             .filter(|binding| binding.ptr_eq(expected))
             .and_then(Weak::upgrade)
             .ok_or(CallError::Retired)?;
-        generation.admit(binding.component())
+        generation.admit(
+            binding.component(),
+            scope.call_quota.as_ref(),
+            self.call_quota.as_ref(),
+        )
     }
 
     pub(crate) fn event_scope(&self, events: &ComponentEvents) -> Result<&Scope, MessageError> {
@@ -282,11 +302,12 @@ pub(crate) struct Scope {
     observations_issued: u64,
     observations_applied: u64,
     preparing: usize,
+    call_quota: Option<Arc<CallQuota>>,
     pub(crate) messages: Messages,
 }
 
 impl Scope {
-    fn new(message_capacity: usize) -> Self {
+    fn new(message_capacity: usize, call_limit: Option<NonZeroUsize>) -> Self {
         Self {
             identity: Arc::new(()),
             phase: ScopePhase::Open,
@@ -297,6 +318,7 @@ impl Scope {
             observations_issued: 0,
             observations_applied: 0,
             preparing: 0,
+            call_quota: call_limit.map(CallQuota::new),
             messages: Messages::new(message_capacity),
         }
     }
@@ -1486,11 +1508,26 @@ impl Generation {
             .cancel(components.iter().map(|id| self.owners[id].as_ref()));
     }
 
-    fn admit(self: &Arc<Self>, component: &'static str) -> Result<Admission, CallError> {
+    fn admit(
+        self: &Arc<Self>,
+        component: &'static str,
+        scope_quota: Option<&Arc<CallQuota>>,
+        kernel_quota: Option<&Arc<CallQuota>>,
+    ) -> Result<Admission, CallError> {
         let mut activity = self.gate.state.lock().expect("call gate");
         activity.check_open(component)?;
+        let scope_permit = scope_quota
+            .map(|quota| quota.acquire(CallError::ScopeCallLimit))
+            .transpose()?;
+        let kernel_permit = kernel_quota
+            .map(|quota| quota.acquire(CallError::KernelCallLimit))
+            .transpose()?;
         activity.calls += 1;
-        Ok(Admission(self.clone()))
+        Ok(Admission {
+            generation: self.clone(),
+            scope_permit,
+            kernel_permit,
+        })
     }
 
     pub(crate) fn provider_available(&self, component: &'static str) -> Result<(), CallError> {
@@ -1605,18 +1642,24 @@ impl Gate {
     }
 }
 
-pub(crate) struct Admission(Arc<Generation>);
+pub(crate) struct Admission {
+    generation: Arc<Generation>,
+    scope_permit: Option<CallPermit>,
+    kernel_permit: Option<CallPermit>,
+}
 
 impl Admission {
     pub(crate) fn generation(&self) -> &Arc<Generation> {
-        &self.0
+        &self.generation
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        let gate = &self.0.gate;
+        let gate = &self.generation.gate;
         let mut state = gate.state.lock().expect("call gate");
+        drop(self.scope_permit.take());
+        drop(self.kernel_permit.take());
         state.calls -= 1;
         if state.calls == 0 {
             gate.idle.notify_all();

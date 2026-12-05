@@ -411,6 +411,85 @@ fn async_calls_cannot_enter_a_dependency_after_its_fault_is_reported() {
 }
 
 #[test]
+fn scope_call_limit_counts_async_calls_through_retirement() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_call_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "old", "old");
+    register_store(&mut builder, "new", "new");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(1)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["old"]).unwrap()),
+        Ok(1)
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare("other", &["old"]).unwrap()),
+        Ok(1)
+    );
+    let old = kernel.service::<Store>("scope").unwrap();
+    let other = kernel.service::<Store>("other").unwrap();
+    let mut call = Box::pin(old.call_async(|_, _| Box::pin(pending::<()>())));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    assert_eq!(old.call(|_, _| ()), Err(CallError::ScopeCallLimit(1)));
+    assert_eq!(other.call(|_, _| ()), Ok(()));
+
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["new", "view"]).unwrap()),
+        Ok(2)
+    );
+    let current = kernel.service::<View>("scope").unwrap();
+    let mut rejected = Box::pin(current.call_async(|_, _| Box::pin(async {})));
+    assert_eq!(
+        rejected.as_mut().poll(&mut context),
+        Poll::Ready(Err(CallError::ScopeCallLimit(1)))
+    );
+    assert_eq!(old.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(other.call(|_, _| ()), Ok(()));
+
+    drop(call);
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(
+        current.call(|_, ctx| ctx.with_dependency::<Store, _>(|value, _| value.clone())),
+        Ok(Ok("new".into()))
+    );
+}
+
+#[test]
+fn kernel_call_limit_rolls_back_rejected_and_unwound_admissions() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_call_limit(NonZeroUsize::MIN);
+    builder.kernel_call_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "store", "data");
+    let kernel = builder.build();
+    for scope in ["first", "second"] {
+        assert_eq!(
+            kernel.commit(kernel.prepare(scope, &["store"]).unwrap()),
+            Ok(1)
+        );
+    }
+    let first = kernel.service::<Store>("first").unwrap();
+    let second = kernel.service::<Store>("second").unwrap();
+    assert_eq!(
+        first.call(|_, _| second.call(|_, _| ())),
+        Ok(Err(CallError::KernelCallLimit(1)))
+    );
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = second.call::<()>(|_, _| panic!("component panic"));
+    }));
+    assert!(failed.is_err());
+    assert_eq!(first.call(|_, _| ()), Ok(()));
+    assert_eq!(second.call(|_, _| ()), Ok(()));
+}
+
+#[test]
 fn component_cannot_fetch_an_undeclared_dependency() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "store", "value");

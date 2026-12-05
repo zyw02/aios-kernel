@@ -346,6 +346,8 @@ pub enum CallError {
         name: &'static str,
         error: Box<CallError>,
     },
+    ScopeCallLimit(usize),
+    KernelCallLimit(usize),
     TaskOutsideCall,
     TaskLimit(usize),
     TaskStart(String),
@@ -374,6 +376,18 @@ impl fmt::Display for CallError {
                 write!(f, "{component} did not declare dependency {service}")
             }
             Self::NamedService { name, error } => write!(f, "{error} (service name {name})"),
+            Self::ScopeCallLimit(limit) => {
+                write!(
+                    f,
+                    "the scope reached its concurrent service call limit of {limit}"
+                )
+            }
+            Self::KernelCallLimit(limit) => {
+                write!(
+                    f,
+                    "the kernel reached its concurrent service call limit of {limit}"
+                )
+            }
             Self::TaskOutsideCall => {
                 f.write_str("background work requires a committed service call")
             }

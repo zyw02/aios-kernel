@@ -3,6 +3,7 @@
 
 mod assembly;
 mod availability;
+mod call_quota;
 mod configuration;
 mod event;
 mod exclusive;
