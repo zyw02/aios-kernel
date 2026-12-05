@@ -1922,20 +1922,49 @@ impl Kernel {
         Ok(report)
     }
 
-    /// Start from the current committed snapshot and observe later revisions.
+    /// Start from the current scope status and observe later revisions.
+    /// Use [Self::subscribe_registry] to start from the full registry instead.
     pub fn subscribe(&self, scope: &str) -> (ScopeStatus, EventCursor) {
         let state = self.state.lock().expect("kernel state");
         let current = state.scopes.get(scope);
         let status = current.map_or_else(ScopeStatus::default, Scope::status);
-        let cursor = EventCursor {
+        let incarnation = current
+            .filter(|scope| scope.has_event_identity())
+            .map(|scope| Arc::downgrade(&scope.identity));
+        let cursor = self.event_cursor(scope, status.revision, incarnation);
+        (status, cursor)
+    }
+
+    /// Read the full registry and subscribe to later lifecycle revisions
+    /// of that same scope in one operation.
+    ///
+    /// An explicitly opened empty scope starts at revision zero. Returns
+    /// `None` if the scope has no registry yet or is closing. If history
+    /// expires, call this again to get a fresh registry and matching cursor.
+    pub fn subscribe_registry(&self, scope: &str) -> Option<(RegistrySnapshot, EventCursor)> {
+        let state = self.state.lock().expect("kernel state");
+        let current = state
+            .scopes
+            .get(scope)
+            .filter(|scope| scope.phase == ScopePhase::Open)?;
+        let registry = current.registry(scope)?;
+        let cursor =
+            self.event_cursor(scope, registry.revision, Some(registry.incarnation.clone()));
+        Some((registry, cursor))
+    }
+
+    fn event_cursor(
+        &self,
+        scope: &str,
+        revision: u64,
+        incarnation: Option<Weak<()>>,
+    ) -> EventCursor {
+        EventCursor {
             owner: Arc::downgrade(&self.identity),
             scope: scope.to_owned(),
-            incarnation: current
-                .filter(|scope| scope.has_event_identity())
-                .map(|scope| Arc::downgrade(&scope.identity)),
-            revision: status.revision,
-        };
-        (status, cursor)
+            incarnation,
+            revision,
+        }
     }
 
     /// Read pending commit notifications without running subscriber code in the kernel.

@@ -186,6 +186,92 @@ fn a_slow_subscriber_recovers_from_the_latest_committed_snapshot() {
 }
 
 #[test]
+fn registry_subscriptions_pair_full_metadata_with_the_next_lifecycle_change() {
+    let mut builder = KernelBuilder::new();
+    register_writer(&mut builder);
+    let kernel = builder.build();
+    assert!(kernel.subscribe_registry("main").is_none());
+    kernel
+        .open_scope(
+            "main",
+            ScopeLimits {
+                lifecycle_history: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    let (initial, mut cursor) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(initial.revision(), 0);
+    assert!(initial.services.is_empty());
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["writer"]).unwrap()),
+        Ok(1)
+    );
+    assert_eq!(
+        kernel.poll_events(&mut cursor),
+        Ok(EventBatch::Events(vec![CommitEvent {
+            scope: "main".into(),
+            revision: 1,
+            components: vec!["writer"],
+            change: ScopeChange::Assembly,
+        }]))
+    );
+
+    for components in [&[][..], &["writer"][..]] {
+        kernel
+            .commit(kernel.prepare("main", components).unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        kernel.poll_events(&mut cursor),
+        Ok(EventBatch::Resync(ScopeStatus {
+            revision: 3,
+            components: vec!["writer"],
+        }))
+    );
+    let (baseline, mut recovered) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(baseline.revision(), 3);
+    assert_eq!(baseline.services[0].binding.service, Writer::ID);
+    assert!(baseline.services[0].available);
+    assert_eq!(
+        kernel.poll_events(&mut recovered),
+        Ok(EventBatch::Events(vec![]))
+    );
+    let observation = kernel.begin_availability_observation(&baseline).unwrap();
+    kernel.report_availability(observation, &[]).unwrap();
+    assert_eq!(
+        kernel.poll_events(&mut recovered),
+        Ok(EventBatch::Events(vec![CommitEvent {
+            scope: "main".into(),
+            revision: 4,
+            components: vec![],
+            change: ScopeChange::Withdrawal(vec!["writer"]),
+        }]))
+    );
+    let (withdrawn, mut closing) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(withdrawn.revision(), 4);
+    assert!(!withdrawn.services[0].available);
+    kernel.close_scope("main");
+    assert!(kernel.subscribe_registry("main").is_none());
+    assert_eq!(
+        kernel.poll_events(&mut closing),
+        Err(EventError::ScopeClosed)
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    kernel.open_scope("main", ScopeLimits::default()).unwrap();
+    let (reopened, mut current) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(reopened.revision(), 0);
+    assert_eq!(
+        kernel.poll_events(&mut recovered),
+        Err(EventError::ScopeClosed)
+    );
+    assert_eq!(
+        kernel.poll_events(&mut current),
+        Ok(EventBatch::Events(vec![]))
+    );
+}
+
+#[test]
 fn an_explicit_scope_binds_event_cursors_before_its_first_commit() {
     let kernel = KernelBuilder::new().build();
     let (_, mut before_open) = kernel.subscribe("compact");

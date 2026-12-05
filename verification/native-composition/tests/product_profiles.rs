@@ -49,7 +49,7 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
     assert_eq!(render(&compact_handle).unwrap(), "Report: compact");
     assert_eq!(render(&full_handle).unwrap(), "Report: full baseline");
     let (_, mut compact_events) = kernel.subscribe("compact");
-    let (_, mut full_events) = kernel.subscribe("full");
+    let (snapshot, mut full_events) = kernel.subscribe_registry("full").unwrap();
 
     let mut extension = ComponentBatch::new();
     expanded_source::register(&mut extension).unwrap();
@@ -80,7 +80,6 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
         formatter,
         ComponentSelection::configured(expanded_source::ID, String::from("full expanded")),
     ];
-    let snapshot = kernel.registry("full").unwrap();
     let preview = kernel.preview_configured_at(&snapshot, &modified).unwrap();
     let candidate = kernel.prepare_preview(preview).unwrap();
     assert_eq!(render(&full_handle).unwrap(), "Report: full baseline");

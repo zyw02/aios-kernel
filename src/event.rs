@@ -34,7 +34,8 @@ pub struct EventCursor {
 #[derive(Debug, Eq, PartialEq)]
 pub enum EventBatch {
     Events(Vec<CommitEvent>),
-    /// History expired. The subscriber can resume from this committed snapshot.
+    /// History expired. The cursor now starts at this scope status.
+    /// Use [crate::Kernel::subscribe_registry] if a full registry is needed.
     Resync(ScopeStatus),
 }
 
