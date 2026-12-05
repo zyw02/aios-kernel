@@ -1853,6 +1853,68 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
 }
 
 #[test]
+fn explicit_empty_scopes_allow_guarded_control_before_the_first_commit() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "ready");
+    let kernel = builder.build();
+    let limits = ScopeLimits::default();
+    kernel.open_scope("product", limits).unwrap();
+    let first = kernel.registry("product").unwrap();
+    assert_eq!(first.revision(), 0);
+    assert_eq!(first.phase, ScopePhase::Open);
+    assert!(first.components.is_empty());
+    assert!(kernel.service_at::<Store>(&first).unwrap().is_none());
+
+    let other_kernel = KernelBuilder::new().build();
+    other_kernel.open_scope("product", limits).unwrap();
+    assert_eq!(
+        other_kernel
+            .collect_scope_retired_at(&first, Duration::ZERO)
+            .unwrap_err(),
+        StaleRegistry
+    );
+    assert!(matches!(
+        kernel.close_scope_at(&first),
+        Ok(ScopeClosure::Draining {
+            preparations: 0,
+            retirements: 0
+        })
+    ));
+    let report = kernel
+        .collect_scope_retired_at(&first, Duration::ZERO)
+        .unwrap();
+    assert_eq!(report.closed_scopes[0].scope, "product");
+
+    kernel.open_scope("product", limits).unwrap();
+    let replacement = kernel.registry("product").unwrap();
+    assert_eq!(replacement.revision(), 0);
+    assert_eq!(kernel.close_scope_at(&first), Err(StaleRegistry));
+    assert!(matches!(
+        kernel.prepare_at(&first, &["store"]),
+        Err(PrepareError::StaleRegistry)
+    ));
+    let candidate = kernel.prepare_at(&replacement, &["store"]).unwrap();
+    assert!(kernel.registry("product").unwrap().services.is_empty());
+    assert_eq!(kernel.commit(candidate), Ok(1));
+    assert_eq!(kernel.close_scope_at(&replacement), Err(StaleRegistry));
+    let current = kernel.registry("product").unwrap();
+    kernel.close_scope_at(&current).unwrap();
+    assert_eq!(
+        kernel
+            .collect_scope_retired_at(&first, Duration::ZERO)
+            .unwrap_err(),
+        StaleRegistry
+    );
+    assert_eq!(kernel.scope_usage("product").unwrap().retirements, 1);
+    let report = kernel
+        .collect_scope_retired_at(&replacement, Duration::ZERO)
+        .unwrap();
+    assert_eq!(report.cleaned[0].revision, 1);
+    assert_eq!(report.closed_scopes[0].scope, "product");
+    assert!(kernel.registry("product").is_none());
+}
+
+#[test]
 fn latest_availability_blocks_prepared_components_even_without_an_active_assembly() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "store", "data");

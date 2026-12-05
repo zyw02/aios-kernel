@@ -31,7 +31,8 @@ pub struct RegisteredService {
     pub available: bool,
 }
 
-/// The published registry of one scope, captured in a single read.
+/// The registry of one committed or explicitly opened scope, captured in a
+/// single read.
 ///
 /// Withdrawn entries can still be present while the current assembly drains.
 /// The snapshot carries metadata without keeping any component alive.
@@ -71,7 +72,7 @@ pub struct StaleRegistry;
 
 impl fmt::Display for StaleRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the registry no longer describes the current open scope")
+        f.write_str("the registry does not match the scope required by this operation")
     }
 }
 

@@ -391,11 +391,15 @@ impl Scope {
     fn matches_revision(&self, revision: u64, incarnation: &Weak<()>) -> bool {
         self.phase == ScopePhase::Open
             && self.revision() == revision
-            && incarnation.ptr_eq(&Arc::downgrade(&self.identity))
+            && self.matches_incarnation(incarnation)
     }
 
     fn matches_observed_scope(&self, incarnation: &Weak<()>) -> bool {
-        self.phase != ScopePhase::Purging && incarnation.ptr_eq(&Arc::downgrade(&self.identity))
+        self.phase != ScopePhase::Purging && self.matches_incarnation(incarnation)
+    }
+
+    fn matches_incarnation(&self, incarnation: &Weak<()>) -> bool {
+        incarnation.ptr_eq(&Arc::downgrade(&self.identity))
     }
 
     fn close(&mut self) -> ScopeClosure {
@@ -553,7 +557,7 @@ impl Scope {
 
     fn registry(&self, name: &str) -> Option<RegistrySnapshot> {
         let revision = self.revision();
-        if revision == 0 {
+        if revision == 0 && !self.explicitly_opened {
             return None;
         }
         let (components, services) = self.active.as_ref().map_or_else(
@@ -1443,7 +1447,8 @@ impl Kernel {
             .map_or_else(ScopeStatus::default, Scope::status)
     }
 
-    /// Inspect providers, consumers, and component state in a committed scope.
+    /// Inspect a committed scope or an explicitly opened scope. An explicitly
+    /// opened scope without a commit has revision zero and an empty registry.
     pub fn registry(&self, scope: &str) -> Option<RegistrySnapshot> {
         self.state
             .lock()
@@ -1656,16 +1661,38 @@ impl Kernel {
     /// The budget applies to waiting for calls and tasks in this scope.
     /// Synchronous cleanup runs to completion.
     pub fn collect_scope_retired(&self, name: &str, budget: Duration) -> Option<ReapReport> {
-        let identity = self
-            .state
-            .lock()
-            .expect("kernel state")
-            .scopes
-            .get(name)?
-            .identity
-            .clone();
+        self.collect_scope_retired_matching(name, None, budget)
+    }
+
+    /// Reclaim retirements only in the scope observed in `snapshot`.
+    /// Later revisions of the same scope, including its closure, are eligible.
+    /// A scope opened under the same name after closure is a different target.
+    /// Waiting and cleanup follow the rules of `collect_scope_retired`.
+    pub fn collect_scope_retired_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+        budget: Duration,
+    ) -> Result<ReapReport, StaleRegistry> {
+        self.collect_scope_retired_matching(&snapshot.scope, Some(&snapshot.incarnation), budget)
+            .ok_or(StaleRegistry)
+    }
+
+    fn collect_scope_retired_matching(
+        &self,
+        name: &str,
+        expected: Option<&Weak<()>>,
+        budget: Duration,
+    ) -> Option<ReapReport> {
+        let identity = {
+            let state = self.state.lock().expect("kernel state");
+            let scope = state.scopes.get(name)?;
+            if expected.is_some_and(|identity| !scope.matches_incarnation(identity)) {
+                return None;
+            }
+            Arc::downgrade(&scope.identity)
+        };
         Some(self.collect_retirements(budget, |candidate, scope| {
-            candidate == name && Arc::ptr_eq(&scope.identity, &identity)
+            candidate == name && scope.matches_incarnation(&identity)
         }))
     }
 
