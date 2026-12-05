@@ -32,8 +32,8 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K17 | 宿主根据旧服务版本选择能力，查询时却获得新版本或同名作用域的服务 | 原子读取当前绑定，并在按快照获取服务时同时校验作用域身份、修订和准入状态 | `registry_lookup_uses_the_inspected_revision_and_scope_incarnation` 及依赖失效、恢复用例 |
 | K18 | 延迟到达的装配或关停指令影响已经变更、或同名重建的作用域 | 按快照执行的准备和关停在状态锁内同时校验作用域身份和修订。装配提交再次校验修订 | `registry_lookup_uses_the_inspected_revision_and_scope_incarnation` |
 | K19 | 作用域得到错误的启动配置，或更新配置后留用不再匹配的实例 | 启动前校验配置类型和存在性。沿用实例要求配置对象和所有依赖实例一致。配置校验失败时仍执行已报告故障的撤回 | `configuration_is_validated_before_any_component_start`、`configured_updates_rebuild_only_the_changed_branch_in_one_scope`、`invalid_configured_selection_still_applies_a_reported_dependency_loss` |
-| K20 | 并发装配或快速切换让两个实例争用一个独占资源 | 在启动回调前原子检查并预留本次全部独占资源。实例通过正常回收结束占用 | `plan_rejects_two_components_claiming_one_exclusive_resource`、`exclusive_reservation_precedes_startup_and_survives_until_retirement_is_clean` |
-| K21 | 回收失败仍允许新实例争用资源，或过期恢复指令解除新故障 | 任何登记的清理失败都会保留该实例的独占资源。只有宿主基于当前失败凭据才能解除占用 | `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
+| K20 | 并发装配或快速切换让两个实例争用一个独占资源 | 在启动回调前原子检查并预留本次全部独占资源。实例通过正常回收结束占用 | TLA+ `ReservationCoversEveryInstance`、`ReleaseFollowsCleanup`，以及冲突、在途调用和清理中的 Rust 测试 |
+| K21 | 回收失败仍允许新实例争用资源，或过期恢复指令解除新故障 | 任何登记的清理失败都会保留该实例的独占资源。只有宿主基于当前失败凭据才能解除占用 | TLA+ `FailedResourcesRemainUnassigned`、`RecoveryUsesTheCurrentFailure`，以及 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
 
 ## 形式化检查及范围
 
@@ -45,7 +45,9 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/Notifications.tla` 检查单个作用域内的消息准入与恢复。模型含一个主题、三个可见修订和最多四条消息，队列容量为一。TLC 比较订阅者读到的消息与完整历史，检查保留消息的顺序、缺口标记和失效实例的准入。跨主题、跨作用域及阻塞等待由 Rust 集成测试验证。
 
-`verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。GitHub Actions 使用 `verification/check.sh` 执行五个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。
+
+`verification/ExclusiveResources.tla` 检查三个实例竞争两个独占资源的过程。其中一个实例必须同时取得两项资源。模型允许启动、退役、在途工作、清理和恢复指令交错，最多产生两次清理故障。TLC 检查实例全程持有所声明的资源、清理失败时资源仍无法分配，以及恢复指令只清除它观察到的故障。GitHub Actions 使用 `verification/check.sh` 执行六个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 
