@@ -401,6 +401,7 @@ struct EventWaiter {
 #[derive(Clone)]
 pub(crate) enum EventInterest {
     Lifecycle,
+    Retirement,
     Topic { id: TopicId, owner: Arc<TaskOwner> },
 }
 
@@ -472,7 +473,18 @@ impl EventWaits {
             self.waiting
                 .extract_if(.., |entry| match &entry.interest {
                     EventInterest::Lifecycle => true,
+                    EventInterest::Retirement => false,
                     EventInterest::Topic { owner, .. } => owner.is_cancelled(),
+                })
+                .map(|entry| entry.waker),
+        );
+    }
+
+    pub(crate) fn wake_retirement(&mut self, wakes: &mut WakeBatch) {
+        wakes.0.extend(
+            self.waiting
+                .extract_if(.., |entry| {
+                    matches!(entry.interest, EventInterest::Retirement)
                 })
                 .map(|entry| entry.waker),
         );

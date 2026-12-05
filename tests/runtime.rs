@@ -8,10 +8,10 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CapacityBlocker, CleanupFailure,
     CommitError, ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch,
-    EventError, ExclusiveResourceConflict, Kernel, KernelBuilder, Manifest, OpenScopeError,
-    PreparationCancellation, PrepareError, ReconcileError, RestartReason, ScopeChange,
-    ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference,
-    StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    EventError, EventWaitError, ExclusiveResourceConflict, Kernel, KernelBuilder, Manifest,
+    OpenScopeError, PreparationCancellation, PrepareError, ReconcileError, RestartReason,
+    RetirementWaitError, ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId,
+    ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -2603,6 +2603,118 @@ fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction
     assert_eq!(usage.in_flight_calls, 0);
     assert_eq!(usage.managed_tasks, 0);
     assert_eq!(current.call(|value, _| value.clone()).unwrap(), "new data");
+}
+
+#[test]
+fn awaiting_retired_work_tracks_calls_and_tasks_of_the_inspected_retirements() {
+    struct RetirementWake {
+        kernel: Weak<Kernel>,
+        count: AtomicUsize,
+    }
+    impl Wake for RetirementWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.kernel.upgrade().unwrap().scope_usage("main");
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (dispatch, background) = mpsc::channel();
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let mark_cleaned = cleaned.clone();
+    let mut builder = KernelBuilder::new();
+    builder.async_task_executor(move |task| dispatch.send(task).unwrap());
+    builder
+        .register(Manifest::new("old").provides::<Store>(1), move |ctx| {
+            ctx.spawn_on_activation_async("drain", |_| Box::pin(pending()))?;
+            let mark_cleaned = mark_cleaned.clone();
+            ctx.defer(move |_| {
+                mark_cleaned.store(true, Ordering::Relaxed);
+                Ok(())
+            });
+            ctx.publish::<Store>(Box::new("old".into()))
+        })
+        .unwrap();
+    register_store(&mut builder, "replacement", "ready");
+    let kernel = Arc::new(builder.build());
+    kernel
+        .open_scope(
+            "main",
+            ScopeLimits {
+                async_event_waits: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["old"]).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("main").unwrap();
+    let old = kernel.service::<Store>("main").unwrap();
+    let mut old_call = Box::pin(old.call_async(|_, _| Box::pin(pending::<()>())));
+    let mut old_task = background.try_recv().unwrap();
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(old_call.as_mut().poll(&mut noop).is_pending());
+    assert!(old_task.as_mut().poll(&mut noop).is_pending());
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["replacement"]).unwrap()),
+        Ok(2)
+    );
+
+    let wake = Arc::new(RetirementWake {
+        kernel: Arc::downgrade(&kernel),
+        count: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(wake.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut cancelled = Box::pin(kernel.wait_retired_work(&snapshot));
+    assert!(cancelled.as_mut().poll(&mut context).is_pending());
+    let (_, mut cursor) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(
+        std::pin::pin!(kernel.wait_events_async(&mut cursor)).poll(&mut context),
+        Poll::Ready(Err(EventWaitError::AsyncWaitLimit(1)))
+    );
+    drop(cancelled);
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 0);
+    let mut drain = Box::pin(kernel.wait_retired_work(&snapshot));
+    fn assert_send(_: &impl Send) {}
+    assert_send(&drain);
+    assert!(drain.as_mut().poll(&mut context).is_pending());
+    assert_eq!(
+        std::pin::pin!(kernel.wait_retired_work(&snapshot)).poll(&mut context),
+        Poll::Ready(Err(RetirementWaitError::AsyncWaitLimit(1)))
+    );
+
+    let replacement = kernel.service::<Store>("main").unwrap();
+    let mut new_call = Box::pin(replacement.call_async(|_, _| Box::pin(pending::<()>())));
+    assert!(new_call.as_mut().poll(&mut noop).is_pending());
+    assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(3));
+    assert_eq!(wake.count.load(Ordering::Relaxed), 0);
+
+    drop(old_call);
+    assert_eq!(wake.count.load(Ordering::Relaxed), 1);
+    assert!(drain.as_mut().poll(&mut context).is_pending());
+    assert!(old_task.as_mut().poll(&mut noop).is_ready());
+    assert_eq!(wake.count.load(Ordering::Relaxed), 2);
+    assert_eq!(drain.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+    assert!(!cleaned.load(Ordering::Relaxed));
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 0);
+    let report = kernel
+        .collect_scope_retired_at(&snapshot, Duration::ZERO)
+        .unwrap();
+    assert!(cleaned.load(Ordering::Relaxed));
+    assert_eq!(report.cleaned[0].revision, 1);
+    assert_eq!(report.pending, 1);
+    assert_eq!(report.pending_retirements[0].revision, 2);
+
+    drop(new_call);
+    kernel.close_scope("main");
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    kernel.open_scope("main", ScopeLimits::default()).unwrap();
+    assert_eq!(
+        std::pin::pin!(kernel.wait_retired_work(&snapshot)).poll(&mut context),
+        Poll::Ready(Err(RetirementWaitError::StaleScope))
+    );
 }
 
 #[test]

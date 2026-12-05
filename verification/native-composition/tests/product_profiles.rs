@@ -126,8 +126,18 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
         assert_eq!(kernel.commit(candidate), Ok(2));
         assert_eq!(render(&full_handle), Err(CallError::Retired));
         assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 1);
+        let mut drain = std::pin::pin!(kernel.wait_retired_work(&snapshot));
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(drain.as_mut().poll(&mut context), Poll::Pending);
         resume.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), "Report: full baseline");
+        assert_eq!(drain.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+        let reaped = kernel
+            .collect_scope_retired_at(&snapshot, Duration::ZERO)
+            .unwrap();
+        assert_eq!(reaped.pending, 0);
+        assert_eq!(reaped.cleaned.len(), 1);
+        assert_eq!(reaped.cleaned[0].revision, 1);
     });
 
     let active = kernel.registry("full").unwrap();

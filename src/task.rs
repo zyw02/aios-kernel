@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::message::WakeBatch;
 use crate::quota::{Permit, Quota};
 use crate::resource::Resources;
-use crate::runtime::{Admission, State, run_component};
+use crate::runtime::{Admission, State, run_component, wake_retirement_waiters};
 use crate::service::ServiceAccess;
 use crate::{
     CallContext, CallError, Manifest, Plan, ServiceFuture, StartResult, TaskFailure, TaskInfo,
@@ -80,6 +80,14 @@ struct TaskState {
     tasks: BTreeMap<u64, TaskEntry>,
     failures: VecDeque<(InstanceId, TaskFailure)>,
     omitted: BTreeMap<InstanceId, usize>,
+}
+
+impl TaskState {
+    fn has_tasks(&self, owners: &BTreeSet<InstanceId>) -> bool {
+        self.tasks
+            .values()
+            .any(|entry| owners.contains(&entry.owner.id))
+    }
 }
 
 impl TaskPool {
@@ -175,18 +183,16 @@ impl TaskPool {
     }
 
     pub(crate) fn wait_for_idle(&self, owners: &BTreeSet<InstanceId>, budget: Duration) -> bool {
-        let busy = |state: &mut TaskState| {
-            state
-                .tasks
-                .values()
-                .any(|entry| owners.contains(&entry.owner.id))
-        };
         let state = self.state.lock().expect("task pool");
-        let (mut state, _) = self
+        let (state, _) = self
             .changed
-            .wait_timeout_while(state, budget, busy)
+            .wait_timeout_while(state, budget, |state| state.has_tasks(owners))
             .expect("task pool");
-        !busy(&mut state)
+        !state.has_tasks(owners)
+    }
+
+    pub(crate) fn is_idle(&self, owners: &BTreeSet<InstanceId>) -> bool {
+        !self.state.lock().expect("task pool").has_tasks(owners)
     }
 
     pub(crate) fn pending(&self, owners: &BTreeSet<InstanceId>) -> Vec<TaskInfo> {
@@ -512,6 +518,9 @@ impl Drop for TaskTicket {
             drop(waker);
             Ok(())
         });
+        if owner.is_cancelled() {
+            wake_retirement_waiters(&owner.state, &owner.scope, &self.pool);
+        }
     }
 }
 

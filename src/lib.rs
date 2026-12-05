@@ -39,7 +39,8 @@ pub use runtime::{
     AssemblyCapacity, AssemblyPreview, CapacityBlocker, CapacityUsage, CleanupFailure, ClosedScope,
     CommitError, ComponentChange, Kernel, KernelBuilder, OpenScopeError, PendingRetirement,
     PrepareError, Prepared, ReapReport, ReconcileError, ReconcileReport, RestartReason,
-    RetiredAssembly, ScopeClosure, ScopeStatus, ScopeUsage, TaskFailure, TaskInfo,
+    RetiredAssembly, RetirementWaitError, ScopeClosure, ScopeStatus, ScopeUsage, TaskFailure,
+    TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,

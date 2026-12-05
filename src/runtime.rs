@@ -1783,6 +1783,7 @@ impl Kernel {
             availability,
             tasks,
             generation: Arc::new(Generation {
+                state: Arc::downgrade(&self.state),
                 scope: scope.to_owned(),
                 revision,
                 plan,
@@ -2198,6 +2199,67 @@ impl Kernel {
     ) -> Result<ReapReport, StaleRegistry> {
         self.collect_scope_retired_matching(&snapshot.scope, Some(&snapshot.incarnation), budget)
             .ok_or(StaleRegistry)
+    }
+
+    /// Wait for the calls and affected tasks of assemblies already retired
+    /// when first polled. Later retirements remain separate.
+    ///
+    /// The scope's asynchronous wait budget is shared with event readers.
+    /// Dropping the future releases its slot. This runs no cleanup callbacks.
+    /// Use [Self::collect_scope_retired_at] to reclaim resources afterwards.
+    /// Private candidates and other views can still hold retiring instances.
+    pub async fn wait_retired_work(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<(), RetirementWaitError> {
+        let name = &snapshot.scope;
+        let through_revision = {
+            let state = self.state.lock().expect("kernel state");
+            state
+                .scopes
+                .get(name)
+                .filter(|scope| scope.matches_incarnation(&snapshot.incarnation))
+                .ok_or(RetirementWaitError::StaleScope)?
+                .retired
+                .last()
+                .map(|retired| retired.generation.revision)
+        };
+        let Some(through_revision) = through_revision else {
+            return Ok(());
+        };
+        let mut registration = WaitRegistration::new(Arc::downgrade(&self.state), name);
+        poll_fn(|cx| {
+            let mut waker = Some(cx.waker().clone());
+            let mut state = self.state.lock().expect("kernel state");
+            let scope = state.scopes.get_mut(name);
+            let Some(scope) =
+                scope.filter(|scope| scope.matches_incarnation(&snapshot.incarnation))
+            else {
+                // The scope observed at entry was reclaimed elsewhere.
+                return Poll::Ready(Ok(()));
+            };
+            // Retirements are appended in revision order and removed after
+            // cleanup. A revision bound observes the original work without
+            // holding generations alive while an executor parks this future.
+            // A racing completion acquires the same lock before notifying.
+            if scope
+                .retired
+                .iter()
+                .take_while(|retired| retired.generation.revision <= through_revision)
+                .all(Retirement::work_is_idle)
+            {
+                return Poll::Ready(Ok(()));
+            }
+            registration
+                .register(
+                    &mut scope.event_waits,
+                    &EventInterest::Retirement,
+                    &mut waker,
+                )
+                .map_err(RetirementWaitError::AsyncWaitLimit)?;
+            Poll::Pending
+        })
+        .await
     }
 
     fn collect_scope_retired_matching(
@@ -2861,9 +2923,14 @@ impl Retirement {
         let owners = removed.into_iter().map(|owner| owner.id).collect();
         Self { generation, owners }
     }
+
+    fn work_is_idle(&self) -> bool {
+        self.generation.gate.is_idle() && self.generation.task_pool.is_idle(&self.owners)
+    }
 }
 
 pub(crate) struct Generation {
+    state: Weak<Mutex<State>>,
     scope: String,
     revision: u64,
     plan: Plan,
@@ -3075,6 +3142,10 @@ impl Gate {
             .expect("call gate");
         state.calls == 0
     }
+
+    fn is_idle(&self) -> bool {
+        self.state.lock().expect("call gate").calls == 0
+    }
 }
 
 pub(crate) struct Admission {
@@ -3096,11 +3167,61 @@ impl Drop for Admission {
         drop(self.scope_permit.take());
         drop(self.kernel_permit.take());
         state.calls -= 1;
-        if state.calls == 0 {
+        let idle = state.calls == 0;
+        let retired = state.closed;
+        if idle {
             gate.idle.notify_all();
+        }
+        drop(state);
+        if idle && retired {
+            wake_retirement_waiters(
+                &self.generation.state,
+                &self.generation.scope,
+                &self.generation.task_pool,
+            );
         }
     }
 }
+
+// The producers release their call or task locks before checking for waiters.
+// The pool identity prevents delayed notifications reaching a reopened scope.
+pub(crate) fn wake_retirement_waiters(
+    state: &Weak<Mutex<State>>,
+    name: &str,
+    pool: &Arc<TaskPool>,
+) {
+    let Some(state) = state.upgrade() else {
+        return;
+    };
+    let mut wakes = WakeBatch::default();
+    let mut state = state.lock().expect("kernel state");
+    if let Some(scope) = state.scopes.get_mut(name)
+        && Arc::ptr_eq(&scope.task_pool, pool)
+    {
+        scope.event_waits.wake_retirement(&mut wakes);
+    }
+}
+
+/// Failure to start or reserve an asynchronous wait for retired work.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RetirementWaitError {
+    StaleScope,
+    AsyncWaitLimit(usize),
+}
+
+impl fmt::Display for RetirementWaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleScope => f.write_str("the inspected scope no longer exists"),
+            Self::AsyncWaitLimit(limit) => {
+                write!(f, "the scope reached its async wait limit of {limit}")
+            }
+        }
+    }
+}
+
+impl Error for RetirementWaitError {}
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct ScopeStatus {
