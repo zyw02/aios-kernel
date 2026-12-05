@@ -2,6 +2,7 @@
 //! Type-checked service contracts and dependency plans for native components.
 
 mod assembly;
+mod availability;
 mod configuration;
 mod event;
 mod exclusive;
@@ -16,6 +17,7 @@ pub use assembly::{
     AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceBinding,
     ServiceConsumer, ServiceId, Suspension, SuspensionReason,
 };
+pub use availability::{AvailabilityError, AvailabilityObservation};
 pub use configuration::ComponentSelection;
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
 pub use exclusive::ExclusiveResourceFailure;

@@ -13,11 +13,11 @@ use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
-    AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, ComponentInstance,
-    ComponentSelection, ComponentState, EventBatch, EventCursor, EventError,
-    ExclusiveResourceFailure, Manifest, MessageError, Plan, RegisteredService, RegistrySnapshot,
-    ScopeChange, ScopePhase, Service, ServiceHandle, ServiceId, StaleRegistry, StartContext,
-    StartResult, Suspension, TaskCancellation,
+    AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
+    ComponentEvents, ComponentInstance, ComponentSelection, ComponentState, EventBatch,
+    EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
+    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
+    ServiceId, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
 };
 
 type Start =
@@ -254,6 +254,8 @@ pub(crate) struct Scope {
     retired: Vec<Retirement>,
     events: VecDeque<CommitEvent>,
     availability: Option<BTreeSet<&'static str>>,
+    observations_issued: u64,
+    observations_applied: u64,
     preparing: usize,
     pub(crate) messages: Messages,
 }
@@ -267,6 +269,8 @@ impl Scope {
             retired: Vec::new(),
             events: VecDeque::new(),
             availability: None,
+            observations_issued: 0,
+            observations_applied: 0,
             preparing: 0,
             messages: Messages::new(message_capacity),
         }
@@ -287,6 +291,10 @@ impl Scope {
         self.phase == ScopePhase::Open
             && self.revision() == snapshot.revision
             && snapshot.incarnation.ptr_eq(&Arc::downgrade(&self.identity))
+    }
+
+    fn matches_observed_scope(&self, incarnation: &Weak<()>) -> bool {
+        self.phase != ScopePhase::Purging && incarnation.ptr_eq(&Arc::downgrade(&self.identity))
     }
 
     fn close(&mut self) -> ScopeClosure {
@@ -482,14 +490,12 @@ impl Scope {
         scope: &str,
         available: BTreeSet<&'static str>,
         capacity: usize,
-    ) -> Result<bool, PrepareError> {
+    ) -> Option<bool> {
         let withdrawn = if let Some(generation) = &self.active {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(&available, &activity);
             if !withdrawn.is_empty() {
-                self.revision()
-                    .checked_add(1)
-                    .ok_or(PrepareError::RevisionExhausted)?;
+                self.revision().checked_add(1)?;
                 generation.withdraw(&mut activity, &withdrawn);
             }
             withdrawn
@@ -503,7 +509,7 @@ impl Scope {
         }
         self.availability = Some(available);
         if withdrawn.is_empty() {
-            return Ok(false);
+            return Some(false);
         }
         let revision = self.revision() + 1;
         let components = self.status().components;
@@ -516,7 +522,7 @@ impl Scope {
             },
             capacity,
         );
-        Ok(true)
+        Some(true)
     }
 }
 
@@ -547,6 +553,59 @@ impl Kernel {
     /// An old observation cannot clear a different failure or a live reservation.
     pub fn release_failed_resource(&self, failure: ExclusiveResourceFailure) -> bool {
         self.exclusive.release_failed(failure)
+    }
+
+    /// Reserve an observation sequence before dispatching an availability check.
+    /// The observation follows the scope across assembly revisions until purged.
+    pub fn begin_availability_observation(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<AvailabilityObservation, AvailabilityError> {
+        let mut state = self.state.lock().expect("kernel state");
+        let scope = state
+            .scopes
+            .get_mut(&snapshot.scope)
+            .filter(|scope| scope.matches_observed_scope(&snapshot.incarnation))
+            .ok_or(AvailabilityError::StaleScope)?;
+        let sequence = scope
+            .observations_issued
+            .checked_add(1)
+            .ok_or(AvailabilityError::ObservationExhausted)?;
+        scope.observations_issued = sequence;
+        Ok(AvailabilityObservation {
+            scope: snapshot.scope.clone(),
+            incarnation: snapshot.incarnation.clone(),
+            sequence,
+        })
+    }
+
+    /// Apply a complete availability report without preparing any components.
+    /// A late task cannot overwrite a newer accepted report. A withdrawn
+    /// instance needs a separate successful assembly to serve again.
+    pub fn report_availability(
+        &self,
+        observation: AvailabilityObservation,
+        available: &[&str],
+    ) -> Result<ScopeStatus, AvailabilityError> {
+        let available = self.available_components(available);
+        let mut state = self.state.lock().expect("kernel state");
+        let scope = state
+            .scopes
+            .get_mut(&observation.scope)
+            .filter(|scope| scope.matches_observed_scope(&observation.incarnation))
+            .ok_or(AvailabilityError::StaleScope)?;
+        if observation.sequence <= scope.observations_applied {
+            return Err(AvailabilityError::StaleObservation);
+        }
+        let changed = scope
+            .observe(&observation.scope, available, self.event_capacity)
+            .ok_or(AvailabilityError::RevisionExhausted)?;
+        scope.observations_applied = observation.sequence;
+        let status = scope.status();
+        if changed {
+            state.events_changed.notify_all();
+        }
+        Ok(status)
     }
 
     /// Validate a configured assembly without executing any component.
@@ -700,10 +759,7 @@ impl Kernel {
         configured: &[ComponentSelection<'_>],
         available: &[&str],
     ) -> Result<ReconcileReport, ReconcileError> {
-        let available: BTreeSet<_> = available
-            .iter()
-            .filter_map(|id| self.catalog.manifest(id).map(|manifest| manifest.id))
-            .collect();
+        let available = self.available_components(available);
         let target = self.resolve_selection(configured).map(|selection| {
             let (plan, suspended) = selection.plan.resolve_available(&available);
             (
@@ -726,10 +782,11 @@ impl Kernel {
             let current_scope = state
                 .scope_or_insert(scope, self.scope_limit)
                 .map_err(ReconcileError::Prepare)?;
-            if current_scope
+            let changed = current_scope
                 .observe(scope, available, self.event_capacity)
-                .map_err(ReconcileError::Prepare)?
-            {
+                .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
+            current_scope.observations_applied = current_scope.observations_issued;
+            if changed {
                 signal.notify_all();
             }
             current_scope
@@ -755,6 +812,13 @@ impl Kernel {
             revision,
             suspended,
         })
+    }
+
+    fn available_components(&self, available: &[&str]) -> BTreeSet<&'static str> {
+        available
+            .iter()
+            .filter_map(|id| self.catalog.manifest(id).map(|manifest| manifest.id))
+            .collect()
     }
 
     fn prepare_plan(

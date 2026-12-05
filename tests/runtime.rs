@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitError, ComponentSelection, ComponentState, EventBatch, KernelBuilder,
-    Manifest, PrepareError, ReconcileError, ScopeChange, ScopeClosure, ScopePhase, Service,
-    ServiceId, StaleRegistry, Suspension, SuspensionReason,
+    AvailabilityError, CallError, CommitError, ComponentSelection, ComponentState, EventBatch,
+    KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange, ScopeClosure, ScopePhase,
+    Service, ServiceId, StaleRegistry, Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -564,6 +564,123 @@ fn latest_availability_blocks_prepared_components_even_without_an_active_assembl
     kernel
         .commit(kernel.prepare("scope", &["store"]).unwrap())
         .unwrap();
+}
+
+#[test]
+fn asynchronous_availability_rejects_delayed_results_without_stopping_healthy_services() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "data");
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["store"]).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    let delayed = kernel.begin_availability_observation(&snapshot).unwrap();
+    let recent = kernel.begin_availability_observation(&snapshot).unwrap();
+    let selected = ["store", "health"];
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &selected).unwrap()),
+        Ok(2)
+    );
+    let store = kernel.service::<Store>("scope").unwrap();
+    let health = kernel.service::<Health>("scope").unwrap();
+
+    let status = kernel.report_availability(recent, &["health"]).unwrap();
+    assert_eq!(status.revision, 3);
+    assert_eq!(status.components, ["health"]);
+    assert_eq!(
+        kernel.report_availability(delayed, &selected),
+        Err(AvailabilityError::StaleObservation)
+    );
+    assert_eq!(
+        store.call(|value, _| value.clone()),
+        Err(CallError::Withdrawn("store"))
+    );
+    assert_eq!(health.call(|value, _| *value), Ok(true));
+    assert!(matches!(
+        kernel.prepare("scope", &selected),
+        Err(PrepareError::Unavailable("store"))
+    ));
+
+    let restored = kernel.begin_availability_observation(&snapshot).unwrap();
+    let status = kernel.report_availability(restored, &selected).unwrap();
+    assert_eq!(status.revision, 3);
+    assert_eq!(status.components, ["health"]);
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &selected).unwrap()),
+        Ok(4)
+    );
+    assert_eq!(
+        store.call(|value, _| value.clone()),
+        Err(CallError::Retired)
+    );
+    assert_eq!(health.call(|value, _| *value), Ok(true));
+    assert!(kernel.service::<Store>("scope").is_some());
+}
+
+#[test]
+fn availability_tickets_cannot_override_combined_reports_or_cross_scope_incarnations() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "value");
+    let kernel = builder.build();
+    let selected = ["store"];
+    let assemble = || {
+        assert_eq!(
+            kernel.commit(kernel.prepare("scope", &selected).unwrap()),
+            Ok(1)
+        );
+        kernel.registry("scope").unwrap()
+    };
+    let old_scope = assemble();
+    let earlier = kernel.begin_availability_observation(&old_scope).unwrap();
+    assert_eq!(
+        kernel
+            .reconcile("scope", &selected, &selected)
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(
+        kernel.report_availability(earlier, &[]),
+        Err(AvailabilityError::StaleObservation)
+    );
+    let late = kernel.begin_availability_observation(&old_scope).unwrap();
+    kernel.close_scope("scope");
+    let closing = kernel.begin_availability_observation(&old_scope).unwrap();
+    assert!(
+        kernel
+            .report_availability(closing, &[])
+            .unwrap()
+            .components
+            .is_empty()
+    );
+    assert_eq!(
+        kernel.collect_retired(Duration::ZERO).closed_scopes[0].scope,
+        "scope"
+    );
+
+    let new_scope = assemble();
+    assert!(matches!(
+        kernel.begin_availability_observation(&old_scope),
+        Err(AvailabilityError::StaleScope)
+    ));
+    assert_eq!(
+        kernel.report_availability(late, &[]),
+        Err(AvailabilityError::StaleScope)
+    );
+    assert_eq!(kernel.status("scope").components, selected);
+    let current = kernel.begin_availability_observation(&new_scope).unwrap();
+    assert_eq!(
+        kernel.report_availability(current, &[]).unwrap().revision,
+        2
+    );
+    assert!(kernel.service::<Store>("scope").is_none());
 }
 
 #[test]

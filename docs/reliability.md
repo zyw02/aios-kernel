@@ -34,6 +34,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K19 | 作用域得到错误的启动配置，或更新配置后留用不再匹配的实例 | 启动前校验配置类型和存在性。沿用实例要求配置对象和所有依赖实例一致。配置校验失败时仍执行已报告故障的撤回 | `configuration_is_validated_before_any_component_start`、`configured_updates_rebuild_only_the_changed_branch_in_one_scope`、`invalid_configured_selection_still_applies_a_reported_dependency_loss` |
 | K20 | 并发装配或快速切换让两个实例争用一个独占资源 | 在启动回调前原子检查并预留本次全部独占资源。实例通过正常回收结束占用 | TLA+ `ReservationCoversEveryInstance`、`ReleaseFollowsCleanup`，以及冲突、在途调用和清理中的 Rust 测试 |
 | K21 | 回收失败仍允许新实例争用资源，或过期恢复指令解除新故障 | 任何登记的清理失败都会保留该实例的独占资源。只有宿主基于当前失败凭据才能解除占用 | TLA+ `FailedResourcesRemainUnassigned`、`RecoveryUsesTheCurrentFailure`，以及 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
+| K22 | 延迟的健康报告覆盖更新的故障判断，或向同名新作用域写入旧运行实例的状态 | 报告凭据绑定原作用域及派发顺序。内核原子校验并应用报告，过期结果不更改可用集合 | `asynchronous_availability_rejects_delayed_results_without_stopping_healthy_services`、`availability_tickets_cannot_override_combined_reports_or_cross_scope_incarnations` |
 
 ## 形式化检查及范围
 
