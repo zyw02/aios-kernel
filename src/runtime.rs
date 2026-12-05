@@ -34,7 +34,7 @@ use crate::{
 
 struct ResolvedSelection {
     plan: Plan,
-    configurations: Configurations,
+    configurations: Arc<Configurations>,
     catalog: Arc<Catalog>,
     factories: BTreeMap<&'static str, Factory>,
 }
@@ -1045,7 +1045,7 @@ impl Kernel {
         }
         Ok(ResolvedSelection {
             plan,
-            configurations,
+            configurations: Arc::new(configurations),
             catalog: components.catalog.clone(),
             factories,
         })
@@ -1172,13 +1172,15 @@ impl Kernel {
             incarnation: snapshot.incarnation.clone(),
             plan: selection.plan,
             configurations: selection.configurations,
-            registrations: selection
-                .factories
-                .iter()
-                .map(|(&id, factory)| (id, factory.registration()))
-                .collect(),
+            registrations: Arc::new(
+                selection
+                    .factories
+                    .iter()
+                    .map(|(&id, factory)| (id, factory.registration()))
+                    .collect(),
+            ),
             availability,
-            changes,
+            changes: changes.into(),
             capacity,
             exclusive_conflicts,
         })
@@ -1243,6 +1245,8 @@ impl Kernel {
 
     /// Prepare the exact selection from a preview if its scope, registrations,
     /// and observed component availability are still current.
+    ///
+    /// Pass a clone to retain the original preview for another attempt.
     pub fn prepare_preview(&self, preview: AssemblyPreview) -> Result<Prepared, PrepareError> {
         self.prepare_preview_selection(preview, None)
     }
@@ -1326,7 +1330,7 @@ impl Kernel {
         if let Some(id) = scope.availability.changed_component(&preview.availability) {
             return Err(PrepareError::AvailabilityChanged(id));
         }
-        for (&id, registration) in &preview.registrations {
+        for (&id, registration) in preview.registrations.iter() {
             if !registered
                 .factories
                 .get(id)
@@ -2375,16 +2379,21 @@ impl Prepared {
 }
 
 /// A configured target and its expected instance changes relative to a scope revision.
+///
+/// Clones share the plan, configuration objects, and registration identities.
+/// Each preparation checks the same revision and eligibility. Cloning alone
+/// starts nothing and reserves nothing.
+#[derive(Clone)]
 #[must_use = "inspect the changes or use the preview to prepare the selection"]
 pub struct AssemblyPreview {
     scope: String,
     base_revision: u64,
     incarnation: Weak<()>,
     plan: Plan,
-    configurations: Configurations,
-    registrations: BTreeMap<&'static str, FactoryRegistration>,
+    configurations: Arc<Configurations>,
+    registrations: Arc<BTreeMap<&'static str, FactoryRegistration>>,
     availability: AvailabilityBasis,
-    changes: Vec<ComponentChange>,
+    changes: Arc<[ComponentChange]>,
     capacity: AssemblyCapacity,
     exclusive_conflicts: Vec<ExclusiveResourceConflict>,
 }

@@ -71,6 +71,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K56 | 宿主分别读取注册表和创建游标，其间发生装配提交，造成漏收生命周期变更 | 在一次状态读取中获取注册表与同一修订的游标。历史溢出后可用相同接口重新建立完整基准 | `registry_subscriptions_pair_full_metadata_with_the_next_lifecycle_change` 和独立 Rust 包装配测试 |
 | K57 | 宿主异步等待漏掉生命周期变更、绕过作用域额度或在同名重建后继续等待 | 等待前在同一状态锁内校验游标、检查历史和登记唤醒。宿主与组件共用额度。关停和取消均清除等待登记 | `host_lifecycle_waits_share_the_scope_quota_with_component_subscriptions` 和 `host_async_events_report_history_gaps_and_stop_at_scope_reopening` |
 | K58 | 宿主刷新资源读数时把已过期的装配计划视为重新有效 | 刷新和实际准备共用作用域、修订、工厂身份和目标可用性检查。失败保留原预览，成功只更新资源读数 | Rust 的容量归还、独占资源故障恢复和工厂变更测试，以及独立 Rust 包装配测试 |
+| K59 | 刷新后有其他候选抢先取得资源，宿主重建计划时改变已检查的配置 | 允许宿主保留原预览，用共享计划与配置的克隆尝试准备。每次尝试独立校验并预留，提交后旧预览不再生效 | Rust 的实例额度、独占资源测试及独立 Rust 包在准备竞争后的重试用例 |
 
 ## 形式化检查及范围
 

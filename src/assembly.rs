@@ -551,9 +551,11 @@ impl Catalog {
 
         let ordered = order(&dependencies)?;
         Ok(Plan {
-            ordered,
-            dependencies,
-            bindings: bindings.into_values().collect(),
+            graph: Arc::new(PlanGraph {
+                ordered,
+                dependencies,
+                bindings: bindings.into_values().collect(),
+            }),
             routes: Arc::new(routes),
         })
     }
@@ -606,21 +608,26 @@ impl ServiceBinding {
 pub(crate) type DependencyEdges = BTreeMap<&'static str, bool>;
 pub(crate) type DependencyRoutes = BTreeMap<&'static str, ImportRoutes>;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Plan {
+    graph: Arc<PlanGraph>,
+    pub(crate) routes: Arc<DependencyRoutes>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlanGraph {
     ordered: Vec<&'static str>,
     dependencies: BTreeMap<&'static str, DependencyEdges>,
     bindings: Vec<ServiceBinding>,
-    pub(crate) routes: Arc<DependencyRoutes>,
 }
 
 impl Plan {
     pub fn startup_order(&self) -> &[&'static str] {
-        &self.ordered
+        &self.graph.ordered
     }
 
     pub fn bindings(&self) -> impl ExactSizeIterator<Item = &ServiceBinding> {
-        self.bindings.iter()
+        self.graph.bindings.iter()
     }
 
     /// Return the explicitly configured address for an import, if it was changed.
@@ -634,7 +641,7 @@ impl Plan {
     }
 
     pub(crate) fn dependencies(&self, component: &str) -> Option<&DependencyEdges> {
-        self.dependencies.get(component)
+        self.graph.dependencies.get(component)
     }
 
     pub(crate) fn dependency_closure(&self, component: &'static str) -> BTreeSet<&'static str> {
@@ -642,7 +649,7 @@ impl Plan {
         let mut pending = vec![component];
         while let Some(id) = pending.pop() {
             if closure.insert(id) {
-                pending.extend(self.dependencies[id].keys().copied());
+                pending.extend(self.graph.dependencies[id].keys().copied());
             }
         }
         closure
@@ -653,14 +660,19 @@ impl Plan {
         available: &BTreeSet<&str>,
     ) -> (Self, Vec<Suspension>) {
         let suspended = self.suspensions(|component| available.contains(component));
+        if suspended.is_empty() {
+            return (self, suspended);
+        }
+        let graph = Arc::make_mut(&mut self.graph);
         let blocked: BTreeSet<_> = suspended.iter().map(|item| item.component).collect();
-        self.ordered
+        graph
+            .ordered
             .retain(|component| !blocked.contains(component));
-        self.dependencies.retain(|component, providers| {
+        graph.dependencies.retain(|component, providers| {
             providers.retain(|provider, _| !blocked.contains(provider));
             !blocked.contains(component)
         });
-        self.bindings.retain_mut(|binding| {
+        graph.bindings.retain_mut(|binding| {
             binding
                 .consumers
                 .retain(|consumer| !blocked.contains(consumer.component));
@@ -673,10 +685,10 @@ impl Plan {
     pub(crate) fn suspensions(&self, available: impl Fn(&str) -> bool) -> Vec<Suspension> {
         let mut eligible = BTreeSet::new();
         let mut suspended = Vec::new();
-        for &component in &self.ordered {
+        for &component in self.startup_order() {
             let reason = if !available(component) {
                 SuspensionReason::Unavailable
-            } else if let Some(dependency) = self.dependencies[component]
+            } else if let Some(dependency) = self.graph.dependencies[component]
                 .iter()
                 .filter_map(|(&provider, &required)| required.then_some(provider))
                 .find(|provider| !eligible.contains(provider))

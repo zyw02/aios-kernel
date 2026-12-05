@@ -90,6 +90,7 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
     ];
     let occupying = kernel.prepare_configured_at(&snapshot, &full).unwrap();
     let mut preview = kernel.preview_configured_at(&snapshot, &modified).unwrap();
+    drop(modified);
     assert_eq!(
         preview.capacity().blockers().collect::<Vec<_>>(),
         [CapacityBlocker::ScopePreparations]
@@ -97,6 +98,13 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
     drop(occupying);
     kernel.refresh_preview(&mut preview).unwrap();
     assert!(preview.capacity().blockers().next().is_none());
+    let competing = kernel.prepare_configured_at(&snapshot, &full).unwrap();
+    assert!(matches!(
+        kernel.prepare_preview(preview.clone()),
+        Err(PrepareError::ScopePreparationLimit { scope, limit: 1 }) if scope == "full"
+    ));
+    assert_eq!(render(&full_handle).unwrap(), "Report: full baseline");
+    drop(competing);
     let candidate = kernel.prepare_preview(preview).unwrap();
     assert_eq!(render(&full_handle).unwrap(), "Report: full baseline");
 

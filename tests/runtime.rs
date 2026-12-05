@@ -5090,7 +5090,13 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
 
     let selected = [ComponentSelection::new("replacement")];
     let before = kernel.registry("compact").unwrap();
-    let fits = kernel.preview_configured_at(&before, &selected).unwrap();
+    let mut blocked = kernel.preview_configured_at(&before, &selected).unwrap();
+    let fits = blocked.clone();
+    assert!(std::ptr::eq(
+        fits.plan().startup_order(),
+        blocked.plan().startup_order()
+    ));
+    assert!(std::ptr::eq(fits.changes(), blocked.changes()));
     assert_eq!(fits.capacity().new_instances, 1);
     assert_eq!(
         fits.capacity().kernel_instances.unwrap().remaining(),
@@ -5098,7 +5104,6 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
     );
     assert!(fits.capacity().blockers().next().is_none());
 
-    let mut blocked = kernel.preview_configured_at(&before, &selected).unwrap();
     let other = kernel.prepare("other", &["other", "extra"]).unwrap();
     kernel.refresh_preview(&mut blocked).unwrap();
     assert_eq!(blocked.capacity().scope_instances.remaining(), Some(1));
@@ -5107,6 +5112,7 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
         blocked.capacity().blockers().collect::<Vec<_>>(),
         [CapacityBlocker::KernelInstances]
     );
+    assert!(fits.capacity().blockers().next().is_none());
     assert!(matches!(
         kernel.prepare_preview(fits),
         Err(PrepareError::KernelInstanceLimit {
@@ -5125,9 +5131,13 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
     assert_eq!(blocked.capacity().new_instances, 1);
     assert!(blocked.capacity().blockers().next().is_none());
     assert_eq!(
-        kernel.commit(kernel.prepare_preview(blocked).unwrap()),
+        kernel.commit(kernel.prepare_preview(blocked.clone()).unwrap()),
         Ok(2)
     );
+    assert!(matches!(
+        kernel.prepare_preview(blocked),
+        Err(PrepareError::StaleRegistry)
+    ));
     assert_eq!(starts.load(Ordering::Relaxed), 1);
 
     let current = kernel.registry("compact").unwrap();
@@ -5271,6 +5281,13 @@ fn preview_reports_exclusive_conflicts_from_start_through_retirement() {
         .unwrap();
     has_both(&waiting);
     drop(replace_camera);
+    assert!(matches!(
+        kernel.prepare_preview(waiting.clone()),
+        Err(PrepareError::ExclusiveResourceBusy {
+            resource: "device.camera",
+            ..
+        })
+    ));
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
     assert_eq!(kernel.status("main").revision, 2);
