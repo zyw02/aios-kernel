@@ -5020,7 +5020,7 @@ fn previews_match_instance_changes_without_starting_or_reserving_components() {
             ComponentChange::Remove("old"),
         ]
     );
-    let obsolete = kernel.preview_configured_at(&snapshot, &desired).unwrap();
+    let mut obsolete = kernel.preview_configured_at(&snapshot, &desired).unwrap();
     assert_eq!(starts.load(Ordering::Relaxed), 0);
     assert_eq!(kernel.status("scope").components, ["base", "old"]);
     drop(occupying);
@@ -5038,6 +5038,10 @@ fn previews_match_instance_changes_without_starting_or_reserving_components() {
             .map(|entry| (entry.component, entry.activation_revision))
             .collect::<Vec<_>>(),
         [("base", 1), ("new", 2)]
+    );
+    assert_eq!(
+        kernel.refresh_preview(&mut obsolete),
+        Err(PrepareError::StaleRegistry)
     );
     assert!(matches!(
         kernel.prepare_preview(obsolete),
@@ -5094,8 +5098,9 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
     );
     assert!(fits.capacity().blockers().next().is_none());
 
+    let mut blocked = kernel.preview_configured_at(&before, &selected).unwrap();
     let other = kernel.prepare("other", &["other", "extra"]).unwrap();
-    let blocked = kernel.preview_configured_at(&before, &selected).unwrap();
+    kernel.refresh_preview(&mut blocked).unwrap();
     assert_eq!(blocked.capacity().scope_instances.remaining(), Some(1));
     assert_eq!(blocked.capacity().kernel_instances.unwrap().in_use, 3);
     assert_eq!(
@@ -5115,6 +5120,10 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
         1
     );
     drop(other);
+    kernel.refresh_preview(&mut blocked).unwrap();
+    assert_eq!(blocked.base_revision(), 1);
+    assert_eq!(blocked.capacity().new_instances, 1);
+    assert!(blocked.capacity().blockers().next().is_none());
     assert_eq!(
         kernel.commit(kernel.prepare_preview(blocked).unwrap()),
         Ok(2)
@@ -5122,7 +5131,7 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
     assert_eq!(starts.load(Ordering::Relaxed), 1);
 
     let current = kernel.registry("compact").unwrap();
-    let needs_replacement = kernel.preview_configured_at(&current, &old).unwrap();
+    let mut needs_replacement = kernel.preview_configured_at(&current, &old).unwrap();
     assert_eq!(needs_replacement.capacity().scope_instances.in_use, 2);
     assert_eq!(
         needs_replacement
@@ -5161,6 +5170,8 @@ fn preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision() {
         0
     );
     assert_eq!(kernel.status("compact").revision, 2);
+    kernel.refresh_preview(&mut needs_replacement).unwrap();
+    assert!(needs_replacement.capacity().blockers().next().is_none());
     assert_eq!(
         kernel.commit(kernel.prepare_preview(needs_replacement).unwrap()),
         Ok(3)
@@ -5255,20 +5266,24 @@ fn preview_reports_exclusive_conflicts_from_start_through_retirement() {
     assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(2));
     assert_eq!(kernel.commit(kernel.prepare("other", &[]).unwrap()), Ok(2));
     let staged = kernel.registry("main").unwrap();
-    let waiting = kernel
+    let mut waiting = kernel
         .preview_configured_at(&staged, &replace_camera)
         .unwrap();
     has_both(&waiting);
+    drop(replace_camera);
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
     assert_eq!(kernel.status("main").revision, 2);
-    assert!(
-        kernel
-            .preview_configured_at(&staged, &replace_camera)
-            .unwrap()
-            .exclusive_resource_conflicts()
-            .is_empty()
+    kernel.refresh_preview(&mut waiting).unwrap();
+    assert_eq!(
+        waiting.changes(),
+        [
+            ComponentChange::Start("camera"),
+            ComponentChange::Start("mic")
+        ]
     );
+    assert!(waiting.exclusive_resource_conflicts().is_empty());
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(
         kernel.commit(kernel.prepare_preview(waiting).unwrap()),
         Ok(3)
@@ -5312,15 +5327,21 @@ fn previews_detect_selected_availability_and_factory_changes_without_a_new_revis
         );
     };
 
-    let prior = preview();
+    let mut prior = preview();
+    let capacity = prior.capacity();
     observe(&["base"]);
     observe(&["base", "plugin", "unrelated"]);
+    assert_eq!(
+        kernel.refresh_preview(&mut prior),
+        Err(PrepareError::AvailabilityChanged("plugin"))
+    );
+    assert_eq!(prior.capacity(), capacity);
     assert!(matches!(
         kernel.prepare_preview(prior),
         Err(PrepareError::AvailabilityChanged("plugin"))
     ));
 
-    let prior = preview();
+    let mut prior = preview();
     kernel.unregister_components(&["plugin"]).unwrap();
     assert!(old_resource.upgrade().is_none());
     let counted = starts.clone();
@@ -5332,6 +5353,10 @@ fn previews_detect_selected_availability_and_factory_changes_without_a_new_revis
         })
         .unwrap();
     kernel.register_components(batch).unwrap();
+    assert_eq!(
+        kernel.refresh_preview(&mut prior),
+        Err(PrepareError::RegistrationChanged("plugin"))
+    );
     assert!(matches!(
         kernel.prepare_preview(prior),
         Err(PrepareError::RegistrationChanged("plugin"))
@@ -5339,8 +5364,9 @@ fn previews_detect_selected_availability_and_factory_changes_without_a_new_revis
     assert_eq!(starts.load(Ordering::Relaxed), 0);
 
     observe(&["base", "plugin", "unrelated"]);
-    let confirmed = preview();
+    let mut confirmed = preview();
     observe(&["base", "plugin"]);
+    kernel.refresh_preview(&mut confirmed).unwrap();
     assert_eq!(
         kernel.commit(kernel.prepare_preview(confirmed).unwrap()),
         Ok(2)
@@ -5776,8 +5802,12 @@ fn failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation() {
     fail_to_start();
     assert!(!kernel.release_failed_resource(obsolete));
     assert_unavailable();
+    let mut inspected = kernel.preview_configured_at(&target, &desired).unwrap();
+    assert!(inspected.exclusive_resource_conflicts()[0].cleanup_failed);
     assert!(kernel.release_failed_resource(kernel.exclusive_resource_failure(RESOURCE).unwrap()));
-    let candidate = kernel.prepare("other", &["replacement"]).unwrap();
+    kernel.refresh_preview(&mut inspected).unwrap();
+    assert!(inspected.exclusive_resource_conflicts().is_empty());
+    let candidate = kernel.prepare_preview(inspected).unwrap();
     assert!(kernel.exclusive_resource_failure(RESOURCE).is_none());
     assert_eq!(kernel.commit(candidate), Ok(1));
 }

@@ -6,8 +6,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitEvent, ComponentBatch, ComponentSelection, EventBatch, PrepareError,
-    ScopeChange, ScopeLimits, Service, ServiceKey, UnregisterError,
+    CallError, CapacityBlocker, CommitEvent, ComponentBatch, ComponentSelection, EventBatch,
+    PrepareError, ScopeChange, ScopeLimits, Service, ServiceKey, UnregisterError,
 };
 use composition_contracts::{Report, TextSource};
 use composition_expanded_source as expanded_source;
@@ -30,7 +30,15 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
             },
         )
         .unwrap();
-    kernel.open_scope("full", ScopeLimits::default()).unwrap();
+    kernel
+        .open_scope(
+            "full",
+            ScopeLimits {
+                preparations: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
 
     let compact = [
         ComponentSelection::configured(LOCAL_SOURCE, String::from("compact")),
@@ -80,7 +88,15 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
         formatter,
         ComponentSelection::configured(expanded_source::ID, String::from("full expanded")),
     ];
-    let preview = kernel.preview_configured_at(&snapshot, &modified).unwrap();
+    let occupying = kernel.prepare_configured_at(&snapshot, &full).unwrap();
+    let mut preview = kernel.preview_configured_at(&snapshot, &modified).unwrap();
+    assert_eq!(
+        preview.capacity().blockers().collect::<Vec<_>>(),
+        [CapacityBlocker::ScopePreparations]
+    );
+    drop(occupying);
+    kernel.refresh_preview(&mut preview).unwrap();
+    assert!(preview.capacity().blockers().next().is_none());
     let candidate = kernel.prepare_preview(preview).unwrap();
     assert_eq!(render(&full_handle).unwrap(), "Report: full baseline");
 

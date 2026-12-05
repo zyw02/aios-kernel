@@ -1151,32 +1151,11 @@ impl Kernel {
                 return Err(PrepareError::Unavailable(id));
             }
             let changes = scope.changes(&selection);
-            let capacity = AssemblyCapacity {
-                new_instances: changes
-                    .iter()
-                    .filter_map(ComponentChange::new_instance)
-                    .count(),
-                scope_instances: CapacityUsage {
-                    in_use: scope.instance_quota.in_use(),
-                    limit: scope.limits.component_instances.map(NonZeroUsize::get),
-                },
-                kernel_instances: self.instance_quota.as_ref().map(|quota| CapacityUsage {
-                    in_use: quota.in_use(),
-                    limit: Some(quota.limit()),
-                }),
-                scope_preparations: CapacityUsage {
-                    in_use: scope.preparing,
-                    limit: Some(scope.limits.preparations.get()),
-                },
-                kernel_preparations: CapacityUsage {
-                    in_use: state.preparing,
-                    limit: Some(self.preparation_limit),
-                },
-                scope_retirements: scope.active.as_ref().map(|_| CapacityUsage {
-                    in_use: scope.retired.len(),
-                    limit: Some(scope.limits.retired_assemblies.get()),
-                }),
-            };
+            let new_instances = changes
+                .iter()
+                .filter_map(ComponentChange::new_instance)
+                .count();
+            let capacity = self.assembly_capacity(&state, scope, new_instances);
             (
                 scope.availability.capture(selection.plan.startup_order()),
                 changes,
@@ -1203,6 +1182,63 @@ impl Kernel {
             capacity,
             exclusive_conflicts,
         })
+    }
+
+    /// Refresh the capacity and exclusive resource observations for the same
+    /// preview. This reserves nothing and preserves the inspected plan and
+    /// configuration. The scope revision, registrations, and availability
+    /// must still match, just as for [Self::prepare_preview].
+    ///
+    /// An error leaves the preview unchanged. Preparation and commit check
+    /// current usage again.
+    pub fn refresh_preview(&self, preview: &mut AssemblyPreview) -> Result<(), PrepareError> {
+        let (capacity, catalog) = {
+            let state = self.state.lock().expect("kernel state");
+            let registered = self.registered_components();
+            let scope = Self::check_preview(&state, preview, &registered)?;
+            let capacity = self.assembly_capacity(&state, scope, preview.capacity.new_instances);
+            (capacity, registered.catalog.clone())
+        };
+        preview.exclusive_conflicts = self.exclusive.conflicts(
+            &catalog,
+            preview
+                .changes
+                .iter()
+                .filter_map(ComponentChange::new_instance),
+        );
+        preview.capacity = capacity;
+        Ok(())
+    }
+
+    fn assembly_capacity(
+        &self,
+        state: &State,
+        scope: &Scope,
+        new_instances: usize,
+    ) -> AssemblyCapacity {
+        AssemblyCapacity {
+            new_instances,
+            scope_instances: CapacityUsage {
+                in_use: scope.instance_quota.in_use(),
+                limit: scope.limits.component_instances.map(NonZeroUsize::get),
+            },
+            kernel_instances: self.instance_quota.as_ref().map(|quota| CapacityUsage {
+                in_use: quota.in_use(),
+                limit: Some(quota.limit()),
+            }),
+            scope_preparations: CapacityUsage {
+                in_use: scope.preparing,
+                limit: Some(scope.limits.preparations.get()),
+            },
+            kernel_preparations: CapacityUsage {
+                in_use: state.preparing,
+                limit: Some(self.preparation_limit),
+            },
+            scope_retirements: scope.active.as_ref().map(|_| CapacityUsage {
+                in_use: scope.retired.len(),
+                limit: Some(scope.limits.retired_assemblies.get()),
+            }),
+        }
     }
 
     /// Prepare the exact selection from a preview if its scope, registrations,
@@ -1247,39 +1283,25 @@ impl Kernel {
         &self,
         preview: AssemblyPreview,
     ) -> Result<(String, ResolvedSelection, Preparation), PrepareError> {
-        let AssemblyPreview {
-            scope: name,
-            base_revision,
-            incarnation,
-            plan,
-            configurations,
-            registrations,
-            availability,
-            ..
-        } = preview;
-        let registered = self.registered_components();
+        let name;
         let selection;
         let preparation = {
             let mut state = self.state.lock().expect("kernel state");
-            let scope = state
-                .scopes
-                .get(&name)
-                .filter(|scope| scope.matches_revision(base_revision, &incarnation))
-                .ok_or(PrepareError::StaleRegistry)?;
-            if let Some(id) = scope.availability.changed_component(&availability) {
-                return Err(PrepareError::AvailabilityChanged(id));
-            }
+            let registered = self.registered_components();
+            Self::check_preview(&state, &preview, &registered)?;
+            let AssemblyPreview {
+                scope,
+                plan,
+                configurations,
+                registrations,
+                availability,
+                ..
+            } = preview;
+            name = scope;
             let factories = registrations
-                .iter()
-                .map(|(&id, registration)| {
-                    let factory = registered
-                        .factories
-                        .get(id)
-                        .filter(|factory| registration.ptr_eq(&factory.registration()))
-                        .ok_or(PrepareError::RegistrationChanged(id))?;
-                    Ok((id, factory.clone()))
-                })
-                .collect::<Result<_, PrepareError>>()?;
+                .keys()
+                .map(|&id| (id, registered.factories[id].clone()))
+                .collect();
             selection = ResolvedSelection {
                 plan,
                 configurations,
@@ -1289,6 +1311,31 @@ impl Kernel {
             self.reserve_preparation(&mut state, &name, &selection, Some(availability))?
         };
         Ok((name, selection, preparation))
+    }
+
+    fn check_preview<'a>(
+        state: &'a State,
+        preview: &AssemblyPreview,
+        registered: &ComponentBatch,
+    ) -> Result<&'a Scope, PrepareError> {
+        let scope = state
+            .scopes
+            .get(&preview.scope)
+            .filter(|scope| scope.matches_revision(preview.base_revision, &preview.incarnation))
+            .ok_or(PrepareError::StaleRegistry)?;
+        if let Some(id) = scope.availability.changed_component(&preview.availability) {
+            return Err(PrepareError::AvailabilityChanged(id));
+        }
+        for (&id, registration) in &preview.registrations {
+            if !registered
+                .factories
+                .get(id)
+                .is_some_and(|factory| registration.ptr_eq(&factory.registration()))
+            {
+                return Err(PrepareError::RegistrationChanged(id));
+            }
+        }
+        Ok(scope)
     }
 
     fn prepare_selection(
