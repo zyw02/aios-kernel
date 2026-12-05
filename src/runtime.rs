@@ -21,8 +21,7 @@ use crate::{
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
     EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
     RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
-    ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
-    UnregisterError,
+    ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskContext, UnregisterError,
 };
 
 struct ResolvedSelection {
@@ -279,12 +278,25 @@ impl State {
         )
     }
 
+    pub(crate) fn admit_task(&self, owner: &TaskOwner) -> Result<Admission, CallError> {
+        let scope = self
+            .scopes
+            .get(owner.scope.as_ref())
+            .ok_or(CallError::Retired)?;
+        let generation = scope.generation_for(owner).ok_or(CallError::Retired)?;
+        generation.admit(
+            owner.id.component,
+            scope.call_quota.as_ref(),
+            self.call_quota.as_ref(),
+        )
+    }
+
     pub(crate) fn event_scope(&self, events: &ComponentEvents) -> Result<&Scope, MessageError> {
         let scope = self
             .scopes
-            .get(events.scope.as_ref())
-            .ok_or(MessageError::Inactive(events.manifest.id))?;
-        scope.check_event_access(events)?;
+            .get(events.owner.scope.as_ref())
+            .ok_or(MessageError::Inactive(events.owner.id.component))?;
+        scope.check_event_access(&events.owner)?;
         Ok(scope)
     }
 
@@ -294,9 +306,9 @@ impl State {
     ) -> Result<&mut Scope, MessageError> {
         let scope = self
             .scopes
-            .get_mut(events.scope.as_ref())
-            .ok_or(MessageError::Inactive(events.manifest.id))?;
-        scope.check_event_access(events)?;
+            .get_mut(events.owner.scope.as_ref())
+            .ok_or(MessageError::Inactive(events.owner.id.component))?;
+        scope.check_event_access(&events.owner)?;
         Ok(scope)
     }
 
@@ -483,17 +495,19 @@ impl Scope {
             .collect()
     }
 
-    fn check_event_access(&self, events: &ComponentEvents) -> Result<(), MessageError> {
-        let id = events.manifest.id;
+    fn generation_for(&self, owner: &TaskOwner) -> Option<&Arc<Generation>> {
+        self.active.as_ref().filter(|generation| {
+            generation
+                .owners
+                .get(owner.id.component)
+                .is_some_and(|active| std::ptr::eq(active.as_ref(), owner))
+        })
+    }
+
+    fn check_event_access(&self, owner: &TaskOwner) -> Result<(), MessageError> {
+        let id = owner.id.component;
         let generation = self
-            .active
-            .as_ref()
-            .filter(|generation| {
-                generation
-                    .owners
-                    .get(id)
-                    .is_some_and(|owner| Arc::ptr_eq(owner, &events.owner))
-            })
+            .generation_for(owner)
             .ok_or(MessageError::Inactive(id))?;
         generation
             .gate
@@ -1260,16 +1274,13 @@ impl Kernel {
             let manifest = Arc::new(catalog.manifest(id).expect("registered component").clone());
             let mut component = Started::new(manifest.clone());
             let events = ComponentEvents {
-                state: Arc::downgrade(&self.state),
-                scope: event_scope.clone(),
                 owner: Arc::new(TaskOwner::new(
-                    id,
+                    manifest.clone(),
                     revision,
                     preparation.serial,
                     Arc::downgrade(&self.state),
                     event_scope.clone(),
                 )),
-                manifest: manifest.clone(),
             };
             let start = &factories[id];
             let configuration = configurations.get(id);
@@ -1990,7 +2001,7 @@ impl Generation {
         component: &'static str,
         name: &str,
         critical: bool,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let (ticket, pinned) = {
             let activity = self.gate.state.lock().expect("call gate");

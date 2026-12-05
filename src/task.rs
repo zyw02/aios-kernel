@@ -8,7 +8,8 @@ use crate::message::WakeBatch;
 use crate::quota::{Permit, Quota};
 use crate::resource::Resources;
 use crate::runtime::{State, run_component};
-use crate::{CallError, Plan, StartResult, TaskFailure, TaskInfo};
+use crate::service::ServiceAccess;
+use crate::{CallContext, CallError, Manifest, Plan, StartResult, TaskFailure, TaskInfo};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct InstanceId {
@@ -19,14 +20,15 @@ pub(crate) struct InstanceId {
 
 pub(crate) struct TaskOwner {
     pub(crate) id: InstanceId,
+    pub(crate) manifest: Arc<Manifest>,
     cancelled: AtomicBool,
-    state: Weak<Mutex<State>>,
-    scope: Arc<str>,
+    pub(crate) state: Weak<Mutex<State>>,
+    pub(crate) scope: Arc<str>,
 }
 
 impl TaskOwner {
     pub(crate) fn new(
-        component: &'static str,
+        manifest: Arc<Manifest>,
         revision: u64,
         preparation: u64,
         state: Weak<Mutex<State>>,
@@ -34,10 +36,11 @@ impl TaskOwner {
     ) -> Self {
         Self {
             id: InstanceId {
-                component,
+                component: manifest.id,
                 revision,
                 preparation,
             },
+            manifest,
             cancelled: AtomicBool::new(false),
             state,
             scope,
@@ -171,7 +174,7 @@ impl TaskPool {
     }
 }
 
-type Task = Box<dyn for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send>;
+type Task = Box<dyn for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send>;
 
 /// Private tasks reserve capacity during startup and wait for publication.
 #[derive(Default)]
@@ -188,7 +191,7 @@ impl PendingTasks {
         owner: &Arc<TaskOwner>,
         name: &str,
         critical: bool,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let ticket = pool.add(owner, name, critical)?;
         self.queued.push((Box::new(task), ticket));
@@ -210,7 +213,7 @@ impl PendingTasks {
             let published = self.published.clone();
             let worker = std::thread::Builder::new()
                 .spawn(move || {
-                    if *published.wait() && !lease.ticket.cancellation().is_cancelled() {
+                    if *published.wait() && !lease.ticket.owner.is_cancelled() {
                         lease.run();
                     }
                 })
@@ -247,8 +250,8 @@ pub(crate) struct TaskTicket {
 }
 
 impl TaskTicket {
-    fn cancellation(&self) -> TaskCancellation<'_> {
-        TaskCancellation {
+    fn context(&self) -> TaskContext<'_> {
+        TaskContext {
             pool: &self.pool,
             owner: &self.owner,
         }
@@ -280,7 +283,7 @@ impl TaskTicket {
     pub(crate) fn spawn(
         self,
         resources: Resources,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let lease = TaskLease {
             task,
@@ -302,7 +305,7 @@ struct TaskLease<F> {
     ticket: TaskTicket,
 }
 
-impl<F: for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult> TaskLease<F> {
+impl<F: for<'scope> FnOnce(TaskContext<'scope>) -> StartResult> TaskLease<F> {
     fn run(self) {
         let Self {
             task,
@@ -310,7 +313,7 @@ impl<F: for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult> TaskLease<F
             mut ticket,
         } = self;
         let mut wakes = WakeBatch::default();
-        ticket.failure = run_component(|| task(ticket.cancellation())).err();
+        ticket.failure = run_component(|| task(ticket.context())).err();
         ticket.report_critical_failure(&mut wakes);
         drop(resources);
         drop(ticket);
@@ -337,13 +340,16 @@ impl Drop for TaskTicket {
     }
 }
 
-/// A signal for cooperative cancellation scoped to one component instance.
-pub struct TaskCancellation<'a> {
+/// A managed task's cancellation signal and access to its component's declared services.
+pub struct TaskContext<'a> {
     pool: &'a TaskPool,
     owner: &'a TaskOwner,
 }
 
-impl TaskCancellation<'_> {
+/// The original name for the cancellation interface of a managed task.
+pub type TaskCancellation<'a> = TaskContext<'a>;
+
+impl TaskContext<'_> {
     pub fn is_cancelled(&self) -> bool {
         self.owner.is_cancelled()
     }
@@ -357,5 +363,31 @@ impl TaskCancellation<'_> {
             .wait_timeout_while(state, budget, |_| !self.is_cancelled())
             .expect("task pool");
         self.is_cancelled()
+    }
+
+    /// Run work with the owner's declared dependencies in its current assembly.
+    /// Each operation consumes one top-level call slot. Once admitted, its
+    /// borrowed service view stays valid until the callback returns, with the
+    /// same provider withdrawal checks as other calls.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::{CallContext, TaskContext};
+    /// fn retain_context(task: &TaskContext<'_>) -> CallContext<'static> {
+    ///     task.with_services(|services| services).unwrap()
+    /// }
+    /// ```
+    pub fn with_services<R>(
+        &self,
+        run: impl for<'call> FnOnce(CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        let state = self.owner.state.upgrade().ok_or(CallError::Retired)?;
+        let operation = state.lock().expect("kernel state").admit_task(self.owner)?;
+        drop(state);
+        let generation = operation.generation();
+        Ok(run(CallContext {
+            owner: &self.owner.manifest,
+            bindings: &generation.bindings,
+            access: ServiceAccess::Committed(generation),
+        }))
     }
 }

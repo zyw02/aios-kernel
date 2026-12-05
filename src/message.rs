@@ -4,13 +4,13 @@ use std::error::Error;
 use std::fmt;
 use std::future::poll_fn;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use crate::EventBatch;
 use crate::runtime::{Scope, State, run_component};
 use crate::task::TaskOwner;
-use crate::{EventBatch, Manifest};
 
 /// The stable name and major version of a notification topic.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -63,16 +63,13 @@ impl TopicContract {
 /// A component instance's declared access to its scope's events.
 #[derive(Clone)]
 pub struct ComponentEvents {
-    pub(crate) state: Weak<Mutex<State>>,
-    pub(crate) scope: Arc<str>,
     pub(crate) owner: Arc<TaskOwner>,
-    pub(crate) manifest: Arc<Manifest>,
 }
 
 impl ComponentEvents {
     /// Publish after the component has committed and while it remains available.
     pub fn publish<T: Topic>(&self, payload: T::Payload) -> Result<u64, MessageError> {
-        self.allow::<T>(&self.manifest.emits)?;
+        self.allow::<T>(&self.owner.manifest.emits)?;
         let state = self.state()?;
         let bytes = T::retained_bytes(&payload).max(std::mem::size_of_val(&payload));
         let payload: Payload = Arc::new(payload);
@@ -84,7 +81,7 @@ impl ComponentEvents {
             let recorded =
                 scope
                     .messages
-                    .append(T::ID, revision, self.manifest.id, &payload, bytes)?;
+                    .append(T::ID, revision, self.owner.id.component, &payload, bytes)?;
             scope.event_waits.wake_topic(T::ID, &mut wakes);
             state.events_changed.notify_all();
             recorded
@@ -97,7 +94,7 @@ impl ComponentEvents {
 
     /// Read notifications published since this instance became active.
     pub fn subscribe<T: Topic>(&self) -> Result<MessageSubscription<T>, MessageError> {
-        self.allow::<T>(&self.manifest.observes)?;
+        self.allow::<T>(&self.owner.manifest.observes)?;
         Ok(MessageSubscription {
             events: self.clone(),
             sequence: None,
@@ -107,8 +104,8 @@ impl ComponentEvents {
 
     /// Observe this scope's committed changes, beginning with this instance's activation.
     pub fn subscribe_lifecycle(&self) -> Result<LifecycleSubscription, MessageError> {
-        if !self.manifest.observes_lifecycle {
-            return Err(MessageError::LifecycleForbidden(self.manifest.id));
+        if !self.owner.manifest.observes_lifecycle {
+            return Err(MessageError::LifecycleForbidden(self.owner.id.component));
         }
         Ok(LifecycleSubscription {
             events: self.clone(),
@@ -121,15 +118,16 @@ impl ComponentEvents {
             return Ok(());
         }
         Err(MessageError::Forbidden {
-            component: self.manifest.id,
+            component: self.owner.id.component,
             topic: T::ID,
         })
     }
 
     fn state(&self) -> Result<Arc<Mutex<State>>, MessageError> {
-        self.state
+        self.owner
+            .state
             .upgrade()
-            .ok_or(MessageError::Inactive(self.manifest.id))
+            .ok_or(MessageError::Inactive(self.owner.id.component))
     }
 
     async fn wait_async<R>(
@@ -168,12 +166,12 @@ struct WaitRegistration<'a> {
 impl Drop for WaitRegistration<'_> {
     fn drop(&mut self) {
         if let Some(identity) = &self.identity
-            && let Some(state) = self.events.state.upgrade()
+            && let Some(state) = self.events.owner.state.upgrade()
         {
             let removed = state
                 .lock()
                 .expect("kernel state")
-                .remove_event_wait(&self.events.scope, identity);
+                .remove_event_wait(&self.events.owner.scope, identity);
             drop(removed);
         }
     }

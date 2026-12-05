@@ -42,4 +42,4 @@ pub use service::{
     CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,
     StartContext, StartResult,
 };
-pub use task::TaskCancellation;
+pub use task::{TaskCancellation, TaskContext};

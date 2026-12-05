@@ -52,6 +52,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K37 | 多主题消息历史累计占用作用域内存，或者跨主题淘汰使订阅者漏报丢失 | 限定作用域内历史总条数和可选载荷额度，超限时淘汰最旧消息。单条超限在更改历史之前拒绝。保留主题最后淘汰的序号，使订阅者被唤醒后仍能读到丢失标记。载荷析构在状态锁外执行 | TLA+ `MessageRetention`，以及跨主题淘汰、超限拒绝和锁外析构的 Rust 测试 |
 | K38 | 多个作用域各自符合任务上限却累计超出设备容量，或仅发出取消信号就过早释放额度 | 各作用域共享可配置的内核任务额度。任务票据持有额度，直到候选放弃或任务及其资源持有结束 | TLA+ `TaskActivation`，以及 `kernel_task_budget_spans_scopes_preparation_and_retirement`、`startup_failure_returns_already_reserved_tasks_to_the_scope` |
 | K39 | 一套产品的清理回调长时间未返回，拖延另一套产品释放旧组件或关停 | 按作用域回收时，只处理指定作用域实例的在途工作、组件与事件历史。同步清理回调在状态锁外执行 | `scope_retirement_excludes_other_ready_or_running_cleanups`、`closing_scope_retains_its_slot_without_blocking_another_scope_cleanup` |
+| K40 | 后台任务绕过依赖权限、调用限额，或借用同名替代实例的权限 | 从原任务实例申请当前组合上的调用准入。共用顶层调用额度，仅在本次借用操作中暴露声明依赖。退出后拒绝新操作 | `managed_task_service_operations_follow_owner_identity_and_call_admission` 和 `TaskContext::with_services` 的编译失败用例 |
 
 ## 形式化检查及范围
 

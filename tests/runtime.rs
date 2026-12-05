@@ -6,10 +6,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentChange,
-    ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError,
-    ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopePhase, Service, ServiceId,
-    ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    AssemblyError, AvailabilityError, CallContext, CallError, CommitError, ComponentBatch,
+    ComponentChange, ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest,
+    PrepareError, ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopePhase, Service,
+    ServiceId, ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason,
+    UnregisterError,
 };
 
 struct Store;
@@ -2173,6 +2174,109 @@ fn parallel_candidates_share_task_budget_without_sharing_ownership() {
     drop(discarded);
     drop(retry);
     assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn managed_task_service_operations_follow_owner_identity_and_call_admission() {
+    type Operation =
+        Box<dyn for<'view> FnOnce(CallContext<'view>) -> Result<String, CallError> + Send>;
+    fn read(context: CallContext<'_>) -> Result<String, CallError> {
+        context.with_dependency::<Store, _>(|source, _| source.clone())
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (submit, operations) = mpsc::channel::<Operation>();
+    let (observed, results) = mpsc::channel();
+    let operations = Mutex::new(Some(operations));
+    let mut builder = KernelBuilder::new();
+    builder.scope_call_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "old", "old value");
+    register_store(&mut builder, "new", "new value");
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    builder
+        .register(Manifest::new("monitor").requires::<Store>(1), move |ctx| {
+            // Only the original monitor consumes this test's operations.
+            if let Some(requests) = operations.lock().unwrap().take() {
+                let observed = observed.clone();
+                ctx.spawn_on_activation("monitor", move |task| {
+                    for run in requests {
+                        observed.send(task.with_services(run).and_then(|result| result))?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let original = ["old", "monitor"];
+    kernel
+        .commit(kernel.prepare("scope", &original).unwrap())
+        .unwrap();
+    let read_from_task = || {
+        submit.send(Box::new(read)).unwrap();
+        results.recv_timeout(timeout).unwrap()
+    };
+    assert_eq!(read_from_task(), Ok("old value".into()));
+
+    let original_with_health = ["old", "monitor", "health"];
+    kernel
+        .commit(kernel.prepare("scope", &original_with_health).unwrap())
+        .unwrap();
+    assert_eq!(read_from_task(), Ok("old value".into()));
+    submit
+        .send(Box::new(|context| {
+            context.with_dependency::<Health, _>(|value, _| value.to_string())
+        }))
+        .unwrap();
+    assert_eq!(
+        results.recv_timeout(timeout).unwrap(),
+        Err(CallError::UndeclaredDependency {
+            component: "monitor",
+            service: Health::ID
+        })
+    );
+
+    let store = kernel.service::<Store>("scope").unwrap();
+    store
+        .call(|_, _| assert_eq!(read_from_task(), Err(CallError::ScopeCallLimit(1))))
+        .unwrap();
+
+    let (entered, ready) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    submit
+        .send(Box::new(move |context| {
+            entered.send(()).unwrap();
+            waiting.recv_timeout(timeout).unwrap();
+            read(context)
+        }))
+        .unwrap();
+    ready.recv_timeout(timeout).unwrap();
+    let replacement = ["new", "monitor", "health"];
+    kernel
+        .commit(kernel.prepare("scope", &replacement).unwrap())
+        .unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        results.recv_timeout(timeout).unwrap(),
+        Ok("old value".into())
+    );
+    assert_eq!(read_from_task(), Err(CallError::Retired));
+    let current = kernel.service::<Store>("scope").unwrap();
+    assert_eq!(current.call(|value, _| value.clone()).unwrap(), "new value");
+
+    drop(submit);
+    assert_eq!(
+        kernel
+            .collect_scope_retired("scope", timeout)
+            .unwrap()
+            .pending,
+        0
+    );
 }
 
 #[test]

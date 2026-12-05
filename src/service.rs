@@ -10,7 +10,7 @@ use crate::assembly::DependencyRoutes;
 use crate::configuration::ImportRoute;
 use crate::runtime::{Admission, Generation, State};
 use crate::task::{PendingTasks, TaskOwner, TaskPool};
-use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
+use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskContext};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
 pub type StartResult = Result<(), ComponentError>;
@@ -129,7 +129,7 @@ impl StartContext<'_> {
     pub fn spawn_on_activation(
         &mut self,
         name: &str,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         self.pending_tasks
             .add(self.task_pool, &self.events.owner, name, false, task)
@@ -139,7 +139,7 @@ impl StartContext<'_> {
     pub fn spawn_critical_on_activation(
         &mut self,
         name: &str,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         self.pending_tasks
             .add(self.task_pool, &self.events.owner, name, true, task)
@@ -358,7 +358,7 @@ impl<'view> CallContext<'view> {
     pub fn spawn_task(
         &self,
         name: &str,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let ServiceAccess::Committed(generation) = self.access else {
             return Err(CallError::TaskOutsideCall);
@@ -371,7 +371,7 @@ impl<'view> CallContext<'view> {
     pub fn spawn_critical_task(
         &self,
         name: &str,
-        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+        task: impl for<'scope> FnOnce(TaskContext<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let ServiceAccess::Committed(generation) = self.access else {
             return Err(CallError::TaskOutsideCall);
