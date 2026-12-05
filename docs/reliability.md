@@ -26,7 +26,9 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 ## 形式化检查及范围
 
-`verification/Assembly.tla` 描述一次作用域装配从准备到提交、切换与回收的状态协议。`Assembly.cfg` 设置两个并发候选、两个调用方和三个提交修订，通知记录与待回收修订的容量都为一。TLC 遍历该边界内的状态，检查旧候选、旧句柄、回收与事件顺序。模型允许候选启动失败、调用结束和任务结束以不同顺序交错。GitHub Actions 执行 `verification/check.sh`。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/Assembly.tla` 描述一个作用域的常规装配协议。`Assembly.cfg` 设置两个并发候选、两个调用方和三个提交修订，通知与待回收修订的容量均为一。TLC 遍历该边界内的状态，检查旧候选、旧句柄、回收与事件顺序。
+
+`verification/Availability.tla` 检查故障撤回。模型含一个提供者、一个依赖者、一个独立组件和两个并发候选，最多四个可见修订。故障报告、候选准备或失败、提交及在途调用可以交错。TLC 检查独立服务保持可见，以及撤回后新依赖调用不会进入失效组件。两份模型均由 GitHub Actions 执行 `verification/check.sh`。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 

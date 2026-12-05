@@ -13,5 +13,7 @@ if [ -z "${AIOS_TLA_JAR:-}" ]; then
 fi
 printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' "$jar" | sha256sum --check
 
-java -XX:+UseParallelGC -Xmx512m -jar "$jar" -workers 2 -metadir "$scratch/states" \
-    -config verification/Assembly.cfg verification/Assembly.tla
+for model in Assembly Availability; do
+    java -XX:+UseParallelGC -Xmx512m -jar "$jar" -workers 2 -metadir "$scratch/$model" \
+        -config "verification/$model.cfg" "verification/$model.tla"
+done
