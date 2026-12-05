@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::runtime::State;
+use crate::runtime::{State, run_component};
 use crate::task::TaskOwner;
 use crate::{EventBatch, Manifest};
 
@@ -69,11 +69,11 @@ impl ComponentEvents {
         let payload: Payload = Arc::new(payload);
         let (sequence, displaced) = {
             let mut state = state.lock().expect("kernel state");
-            let revision = state.check_event_access(self)?;
-            let recorded =
-                state
-                    .messages
-                    .append(&self.scope, T::ID, revision, self.manifest.id, &payload)?;
+            let scope = state.event_scope_mut(self)?;
+            let revision = scope.revision();
+            let recorded = scope
+                .messages
+                .append(T::ID, revision, self.manifest.id, &payload)?;
             state.events_changed.notify_all();
             recorded
         };
@@ -137,21 +137,21 @@ impl<T: Topic> MessageSubscription<T> {
     /// wakes the reader. An empty batch marks a timeout.
     pub fn wait(&mut self, budget: Duration) -> Result<MessageBatch<T>, MessageError> {
         let state = self.events.state()?;
-        let scope = &self.events.scope;
         let activation = self.events.owner.id.revision;
         let (records, lagged) = {
             let state = state.lock().expect("kernel state");
             let signal = state.events_changed.clone();
             let (state, _) = signal
                 .wait_timeout_while(state, budget, |state| {
-                    state.check_event_access(&self.events).is_ok()
-                        && !state
-                            .messages
-                            .ready(scope, T::ID, activation, self.sequence)
+                    state
+                        .event_scope(&self.events)
+                        .is_ok_and(|scope| !scope.messages.ready(T::ID, activation, self.sequence))
                 })
                 .expect("kernel state");
-            state.check_event_access(&self.events)?;
-            state.messages.read(scope, T::ID, activation, self.sequence)
+            state
+                .event_scope(&self.events)?
+                .messages
+                .read(T::ID, activation, self.sequence)
         };
         let messages = records
             .into_iter()
@@ -182,12 +182,13 @@ impl LifecycleSubscription {
         let (state, _) = signal
             .wait_timeout_while(state, budget, |state| {
                 state
-                    .check_event_access(&self.events)
-                    .is_ok_and(|revision| revision <= self.revision)
+                    .event_scope(&self.events)
+                    .is_ok_and(|scope| scope.revision() <= self.revision)
             })
             .expect("kernel state");
-        state.check_event_access(&self.events)?;
-        Ok(state.poll_scope_events(&self.events.scope, &mut self.revision))
+        Ok(state
+            .event_scope(&self.events)?
+            .poll_events(&mut self.revision))
     }
 }
 
@@ -268,32 +269,26 @@ struct TopicJournal {
 }
 
 pub(crate) struct Messages {
-    scopes: BTreeMap<Arc<str>, BTreeMap<TopicId, TopicJournal>>,
+    topics: BTreeMap<TopicId, TopicJournal>,
     capacity: usize,
 }
 
 impl Messages {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            scopes: BTreeMap::new(),
+            topics: BTreeMap::new(),
             capacity,
         }
     }
 
     fn append(
         &mut self,
-        scope: &Arc<str>,
         topic: TopicId,
         revision: u64,
         publisher: &'static str,
         payload: &Payload,
     ) -> Result<(u64, Option<Record>), MessageError> {
-        let journal = self
-            .scopes
-            .entry(scope.clone())
-            .or_default()
-            .entry(topic)
-            .or_default();
+        let journal = self.topics.entry(topic).or_default();
         let sequence = journal
             .records
             .back()
@@ -318,14 +313,8 @@ impl Messages {
         Ok((sequence, displaced))
     }
 
-    fn read(
-        &self,
-        scope: &str,
-        topic: TopicId,
-        activation: u64,
-        sequence: Option<u64>,
-    ) -> (Vec<Record>, bool) {
-        let Some(journal) = self.journal(scope, topic) else {
+    fn read(&self, topic: TopicId, activation: u64, sequence: Option<u64>) -> (Vec<Record>, bool) {
+        let Some(journal) = self.topics.get(&topic) else {
             return (Vec::new(), false);
         };
         let records = journal
@@ -342,15 +331,39 @@ impl Messages {
         (records, lagged)
     }
 
-    fn ready(&self, scope: &str, topic: TopicId, activation: u64, sequence: Option<u64>) -> bool {
-        self.journal(scope, topic)
+    fn ready(&self, topic: TopicId, activation: u64, sequence: Option<u64>) -> bool {
+        self.topics
+            .get(&topic)
             .and_then(|journal| journal.records.back())
             .is_some_and(|record| {
                 record.revision >= activation && sequence.is_none_or(|seen| record.sequence > seen)
             })
     }
 
-    fn journal(&self, scope: &str, topic: TopicId) -> Option<&TopicJournal> {
-        self.scopes.get(scope)?.get(&topic)
+    pub(crate) fn detach(&mut self) -> Self {
+        let topics = std::mem::take(&mut self.topics);
+        Self {
+            topics,
+            capacity: self.capacity,
+        }
+    }
+
+    pub(crate) fn purge(self) -> usize {
+        let mut failures = 0;
+        for record in self
+            .topics
+            .into_values()
+            .flat_map(|journal| journal.records)
+        {
+            if run_component(|| {
+                drop(record);
+                Ok(())
+            })
+            .is_err()
+            {
+                failures += 1;
+            }
+        }
+        failures
     }
 }

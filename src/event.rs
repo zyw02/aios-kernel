@@ -23,6 +23,7 @@ pub enum ScopeChange {
 pub struct EventCursor {
     pub(crate) owner: Weak<()>,
     pub(crate) scope: String,
+    pub(crate) incarnation: Option<Weak<()>>,
     pub(crate) revision: u64,
 }
 
@@ -34,11 +35,17 @@ pub enum EventBatch {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub struct EventError;
+pub enum EventError {
+    ForeignKernel,
+    ScopeClosed,
+}
 
 impl fmt::Display for EventError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the event cursor belongs to a different kernel")
+        match self {
+            Self::ForeignKernel => f.write_str("the event cursor belongs to a different kernel"),
+            Self::ScopeClosed => f.write_str("the event cursor's scope has closed"),
+        }
     }
 }
 

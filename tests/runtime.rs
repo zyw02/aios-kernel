@@ -1,9 +1,10 @@
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
     CallError, CommitError, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError,
-    ScopeChange, Service, ServiceId, Suspension, SuspensionReason,
+    ScopeChange, ScopeClosure, Service, ServiceId, Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -756,4 +757,197 @@ fn stale_candidate_releases_shared_dependency_after_its_own_cleanup() {
     assert_eq!(*log.lock().unwrap(), ["new"]);
     assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
     assert_eq!(*log.lock().unwrap(), ["new", "store"]);
+}
+
+#[test]
+fn capacity_counts_startup_until_candidate_cleanup_finishes() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_limit(NonZeroUsize::MIN);
+    builder.preparation_limit(NonZeroUsize::MIN);
+    builder.scope_preparation_limit(NonZeroUsize::MIN);
+    let (entered, ready) = mpsc::channel();
+    let (continue_start, resume) = mpsc::channel();
+    let (cleanup_entered, cleanup_ready) = mpsc::channel();
+    let (continue_cleanup, cleanup_resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let cleanup_resume = Mutex::new(Some(cleanup_resume));
+    let timeout = Duration::from_secs(5);
+    builder
+        .register(Manifest::new("slow"), move |ctx| {
+            let cleanup_resume = cleanup_resume.lock().unwrap().take().unwrap();
+            let cleanup_entered = cleanup_entered.clone();
+            ctx.defer(move |_| {
+                cleanup_entered.send(())?;
+                cleanup_resume.recv_timeout(timeout)?;
+                Ok(())
+            });
+            entered.send(())?;
+            resume.lock().unwrap().recv_timeout(timeout)?;
+            Err("startup failure".into())
+        })
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    let worker_kernel = kernel.clone();
+    let worker = std::thread::spawn(move || worker_kernel.prepare("main", &["slow"]));
+    ready.recv_timeout(timeout).unwrap();
+    assert!(matches!(
+        kernel.prepare("main", &[]),
+        Err(PrepareError::ScopePreparationLimit { limit: 1, .. })
+    ));
+    assert!(matches!(
+        kernel.prepare("other", &[]),
+        Err(PrepareError::PreparationLimit(1))
+    ));
+    continue_start.send(()).unwrap();
+    cleanup_ready.recv_timeout(timeout).unwrap();
+    assert!(matches!(
+        kernel.prepare("other", &[]),
+        Err(PrepareError::PreparationLimit(1))
+    ));
+    continue_cleanup.send(()).unwrap();
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(PrepareError::Component { id: "slow", .. })
+    ));
+
+    let unused = kernel.prepare("other", &[]).unwrap();
+    drop(unused);
+    assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(1));
+}
+
+#[test]
+fn closing_a_scope_stops_preparation_at_the_next_start_boundary() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_limit(NonZeroUsize::MIN);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let observed = log.clone();
+    let (entered, ready) = mpsc::channel();
+    let (continue_start, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let timeout = Duration::from_secs(5);
+    builder
+        .register(Manifest::new("a"), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("a cleaned");
+                Ok(())
+            });
+            entered.send(())?;
+            resume.lock().unwrap().recv_timeout(timeout)?;
+            Ok(())
+        })
+        .unwrap();
+    let observed = log.clone();
+    builder
+        .register(Manifest::new("b"), move |_| {
+            observed.lock().unwrap().push("b started");
+            Ok(())
+        })
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    let worker_kernel = kernel.clone();
+    let worker = std::thread::spawn(move || worker_kernel.prepare("main", &["a", "b"]));
+    ready.recv_timeout(timeout).unwrap();
+    assert_eq!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining {
+            preparations: 1,
+            retirements: 0
+        }
+    );
+    assert!(
+        kernel
+            .collect_retired(Duration::ZERO)
+            .closed_scopes
+            .is_empty()
+    );
+    assert!(matches!(
+        kernel.prepare("other", &[]),
+        Err(PrepareError::ScopeLimit(1))
+    ));
+    continue_start.send(()).unwrap();
+    assert!(
+        matches!(worker.join().unwrap(), Err(PrepareError::ScopeClosing(scope)) if scope == "main")
+    );
+    assert_eq!(*log.lock().unwrap(), ["a cleaned"]);
+    assert_eq!(
+        kernel.collect_retired(Duration::ZERO).closed_scopes[0].scope,
+        "main"
+    );
+    assert_eq!(kernel.close_scope("main"), ScopeClosure::Closed);
+    assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(1));
+}
+
+#[test]
+fn close_revokes_active_services_even_with_a_full_retirement_backlog() {
+    let mut builder = KernelBuilder::new();
+    builder.retirement_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "store", "retained");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(17)),
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("unrelated"), |_| Ok(()))
+        .unwrap();
+    let kernel = builder.build();
+    let initial = ["store", "view"];
+    kernel
+        .commit(kernel.prepare("main", &initial).unwrap())
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (finish, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let handle = kernel.service::<View>("main").unwrap();
+    let worker = std::thread::spawn(move || {
+        handle
+            .call(|_, ctx| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(timeout).unwrap();
+                ctx.with_dependency::<Store, _>(|value, _| value.clone())
+            })
+            .unwrap()
+    });
+    ready.recv_timeout(timeout).unwrap();
+
+    assert_eq!(
+        kernel.commit(
+            kernel
+                .prepare("main", &["store", "view", "unrelated"])
+                .unwrap()
+        ),
+        Ok(2)
+    );
+    let handle = kernel.service::<View>("main").unwrap();
+    let candidate = kernel.prepare("main", &initial).unwrap();
+    assert_eq!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining {
+            preparations: 1,
+            retirements: 2
+        }
+    );
+    assert_eq!(handle.call(|value, _| *value), Err(CallError::Retired));
+    assert!(
+        matches!(kernel.commit(candidate), Err(CommitError::ScopeClosing(scope)) if scope == "main")
+    );
+    assert!(matches!(
+        kernel.reconcile("main", &initial, &["view"]),
+        Err(ReconcileError::Prepare(PrepareError::ScopeClosing(_)))
+    ));
+    assert!(
+        kernel
+            .collect_retired(Duration::ZERO)
+            .closed_scopes
+            .is_empty()
+    );
+    finish.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(CallError::Withdrawn("store")));
+    let report = kernel.collect_retired(timeout);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.closed_scopes[0].scope, "main");
 }

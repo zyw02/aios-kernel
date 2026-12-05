@@ -26,6 +26,9 @@ pub struct KernelBuilder {
     message_capacity: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
     retirement_limit: Option<NonZeroUsize>,
+    scope_limit: Option<NonZeroUsize>,
+    preparation_limit: Option<NonZeroUsize>,
+    scope_preparation_limit: Option<NonZeroUsize>,
 }
 
 impl KernelBuilder {
@@ -68,6 +71,24 @@ impl KernelBuilder {
         self
     }
 
+    /// Maximum number of open or draining scopes. Defaults to 256.
+    pub fn scope_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.scope_limit = Some(limit);
+        self
+    }
+
+    /// Maximum number of private preparations across the kernel. Defaults to 32.
+    pub fn preparation_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.preparation_limit = Some(limit);
+        self
+    }
+
+    /// Maximum number of private preparations in one scope. Defaults to 4.
+    pub fn scope_preparation_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.scope_preparation_limit = Some(limit);
+        self
+    }
+
     pub fn build(self) -> Kernel {
         Kernel {
             catalog: self.catalog,
@@ -76,9 +97,15 @@ impl KernelBuilder {
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
-            state: Arc::new(Mutex::new(State::new(
-                self.message_capacity.map_or(32, NonZeroUsize::get),
-            ))),
+            scope_limit: self.scope_limit.map_or(256, NonZeroUsize::get),
+            preparation_limit: self.preparation_limit.map_or(32, NonZeroUsize::get),
+            scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
+            state: Arc::new(Mutex::new(State {
+                message_capacity: self.message_capacity.map_or(32, NonZeroUsize::get),
+                scopes: BTreeMap::new(),
+                preparing: 0,
+                events_changed: Arc::new(Condvar::new()),
+            })),
         }
     }
 }
@@ -91,33 +118,127 @@ pub struct Kernel {
     event_capacity: usize,
     task_limit: usize,
     retirement_limit: usize,
+    scope_limit: usize,
+    preparation_limit: usize,
+    scope_preparation_limit: usize,
     state: Arc<Mutex<State>>,
 }
 
 pub(crate) struct State {
-    active: BTreeMap<String, Arc<Generation>>,
-    retired: Vec<Retirement>,
-    events: BTreeMap<String, VecDeque<CommitEvent>>,
-    availability: BTreeMap<String, BTreeSet<&'static str>>,
-    pub(crate) messages: Messages,
+    scopes: BTreeMap<String, Scope>,
+    message_capacity: usize,
+    preparing: usize,
     pub(crate) events_changed: Arc<Condvar>,
 }
 
 impl State {
+    fn scope_or_insert(&mut self, name: &str, limit: usize) -> Result<&mut Scope, PrepareError> {
+        let full = self.scopes.len() == limit;
+        let scope = match self.scopes.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) if !full => {
+                entry.insert(Scope::new(self.message_capacity))
+            }
+            std::collections::btree_map::Entry::Vacant(_) => {
+                return Err(PrepareError::ScopeLimit(limit));
+            }
+        };
+        Ok(scope)
+    }
+
+    pub(crate) fn admit(
+        &self,
+        scope: &str,
+        service: ServiceId,
+        expected: &Weak<Binding>,
+    ) -> Result<Admission, CallError> {
+        let generation = self
+            .scopes
+            .get(scope)
+            .and_then(|scope| scope.active.as_ref())
+            .ok_or(CallError::Retired)?;
+        let binding = generation
+            .bindings
+            .get(&service)
+            .filter(|binding| binding.ptr_eq(expected))
+            .and_then(Weak::upgrade)
+            .ok_or(CallError::Retired)?;
+        generation.admit(binding.component())
+    }
+
+    pub(crate) fn event_scope(&self, events: &ComponentEvents) -> Result<&Scope, MessageError> {
+        let scope = self
+            .scopes
+            .get(events.scope.as_ref())
+            .ok_or(MessageError::Inactive(events.manifest.id))?;
+        scope.check_event_access(events)?;
+        Ok(scope)
+    }
+
+    pub(crate) fn event_scope_mut(
+        &mut self,
+        events: &ComponentEvents,
+    ) -> Result<&mut Scope, MessageError> {
+        let scope = self
+            .scopes
+            .get_mut(events.scope.as_ref())
+            .ok_or(MessageError::Inactive(events.manifest.id))?;
+        scope.check_event_access(events)?;
+        Ok(scope)
+    }
+}
+
+#[derive(Eq, PartialEq)]
+enum ScopePhase {
+    Open,
+    Closing,
+    Purging,
+}
+
+pub(crate) struct Scope {
+    identity: Arc<()>,
+    phase: ScopePhase,
+    active: Option<Arc<Generation>>,
+    retired: Vec<Retirement>,
+    events: VecDeque<CommitEvent>,
+    availability: Option<BTreeSet<&'static str>>,
+    preparing: usize,
+    pub(crate) messages: Messages,
+}
+
+impl Scope {
     fn new(message_capacity: usize) -> Self {
         Self {
-            active: BTreeMap::new(),
+            identity: Arc::new(()),
+            phase: ScopePhase::Open,
+            active: None,
             retired: Vec::new(),
-            events: BTreeMap::new(),
-            availability: BTreeMap::new(),
+            events: VecDeque::new(),
+            availability: None,
+            preparing: 0,
             messages: Messages::new(message_capacity),
-            events_changed: Arc::new(Condvar::new()),
         }
     }
 
-    fn preparation(&self, scope: &str, plan: &Plan, task_limit: usize) -> Preparation {
+    fn check_open(&self, name: &str) -> Result<(), PrepareError> {
+        if self.phase != ScopePhase::Open {
+            return Err(PrepareError::ScopeClosing(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn ready_to_purge(&self) -> bool {
+        self.phase == ScopePhase::Closing && self.preparing == 0 && self.retired.is_empty()
+    }
+
+    fn preparation(
+        &self,
+        plan: &Plan,
+        task_limit: usize,
+        permit: PreparationPermit,
+    ) -> Preparation {
         let mut resources = Resources::new(plan.startup_order().to_vec());
-        let task_pool = if let Some(previous) = self.active.get(scope) {
+        let task_pool = if let Some(previous) = &self.active {
             let activity = previous.gate.state.lock().expect("call gate");
             let previous_resources = previous.resources.lock().expect("assembly resources");
             resources.reuse(
@@ -131,33 +252,18 @@ impl State {
             Arc::new(TaskPool::new(task_limit))
         };
         Preparation {
-            base_revision: self.revision(scope),
+            base_revision: self.revision(),
             resources,
             task_pool,
+            permit,
         }
     }
 
-    pub(crate) fn admit(
-        &self,
-        scope: &str,
-        service: ServiceId,
-        expected: &Weak<Binding>,
-    ) -> Result<Admission, CallError> {
-        let generation = self.active.get(scope).ok_or(CallError::Retired)?;
-        let binding = generation
-            .bindings
-            .get(&service)
-            .filter(|binding| binding.ptr_eq(expected))
-            .and_then(Weak::upgrade)
-            .ok_or(CallError::Retired)?;
-        generation.admit(binding.component())
-    }
-
-    pub(crate) fn check_event_access(&self, events: &ComponentEvents) -> Result<u64, MessageError> {
+    fn check_event_access(&self, events: &ComponentEvents) -> Result<(), MessageError> {
         let id = events.manifest.id;
         let generation = self
             .active
-            .get(events.scope.as_ref())
+            .as_ref()
             .filter(|generation| {
                 generation
                     .owners
@@ -174,19 +280,15 @@ impl State {
             .map_err(|error| match error {
                 CallError::Withdrawn(_) => MessageError::Withdrawn(id),
                 _ => MessageError::Inactive(id),
-            })?;
-        Ok(self.revision(&events.scope))
+            })
     }
 
-    fn revision(&self, scope: &str) -> u64 {
-        self.events
-            .get(scope)
-            .and_then(VecDeque::back)
-            .map_or(0, |event| event.revision)
+    pub(crate) fn revision(&self) -> u64 {
+        self.events.back().map_or(0, |event| event.revision)
     }
 
-    fn status(&self, scope: &str) -> ScopeStatus {
-        let components = self.active.get(scope).map_or_else(Vec::new, |generation| {
+    fn status(&self) -> ScopeStatus {
+        let components = self.active.as_ref().map_or_else(Vec::new, |generation| {
             let activity = generation.gate.state.lock().expect("call gate");
             generation
                 .plan
@@ -197,33 +299,30 @@ impl State {
                 .collect()
         });
         ScopeStatus {
-            revision: self.revision(scope),
+            revision: self.revision(),
             components,
         }
     }
 
     fn record(&mut self, event: CommitEvent, capacity: usize) {
-        let journal = self.events.entry(event.scope.clone()).or_default();
-        if journal.len() == capacity {
-            journal.pop_front();
+        if self.events.len() == capacity {
+            self.events.pop_front();
         }
-        journal.push_back(event);
-        self.events_changed.notify_all();
+        self.events.push_back(event);
     }
 
-    pub(crate) fn poll_scope_events(&self, scope: &str, revision: &mut u64) -> EventBatch {
-        let Some(journal) = self.events.get(scope) else {
-            return EventBatch::Events(Vec::new());
-        };
-        if journal
+    pub(crate) fn poll_events(&self, revision: &mut u64) -> EventBatch {
+        if self
+            .events
             .front()
             .is_some_and(|first| *revision < first.revision - 1)
         {
-            let status = self.status(scope);
+            let status = self.status();
             *revision = status.revision;
             return EventBatch::Resync(status);
         }
-        let events: Vec<_> = journal
+        let events: Vec<_> = self
+            .events
             .iter()
             .filter(|event| event.revision > *revision)
             .cloned()
@@ -234,8 +333,8 @@ impl State {
         EventBatch::Events(events)
     }
 
-    fn unavailable(&self, scope: &str, plan: &Plan) -> Option<&'static str> {
-        let available = self.availability.get(scope)?;
+    fn unavailable(&self, plan: &Plan) -> Option<&'static str> {
+        let available = self.availability.as_ref()?;
         plan.startup_order()
             .iter()
             .copied()
@@ -247,12 +346,12 @@ impl State {
         scope: &str,
         available: BTreeSet<&'static str>,
         capacity: usize,
-    ) -> Result<(), PrepareError> {
-        let withdrawn = if let Some(generation) = self.active.get(scope) {
+    ) -> Result<bool, PrepareError> {
+        let withdrawn = if let Some(generation) = &self.active {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(&available, &activity);
             if !withdrawn.is_empty() {
-                self.revision(scope)
+                self.revision()
                     .checked_add(1)
                     .ok_or(PrepareError::RevisionExhausted)?;
                 generation.withdraw(&mut activity, &withdrawn);
@@ -261,22 +360,17 @@ impl State {
         } else {
             Vec::new()
         };
-        for generation in self
-            .retired
-            .iter()
-            .map(|retired| &retired.generation)
-            .filter(|generation| generation.scope == scope)
-        {
+        for generation in self.retired.iter().map(|retired| &retired.generation) {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(&available, &activity);
             generation.withdraw(&mut activity, &withdrawn);
         }
-        self.availability.insert(scope.to_owned(), available);
+        self.availability = Some(available);
         if withdrawn.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let revision = self.revision(scope) + 1;
-        let components = self.status(scope).components;
+        let revision = self.revision() + 1;
+        let components = self.status().components;
         self.record(
             CommitEvent {
                 scope: scope.to_owned(),
@@ -286,7 +380,7 @@ impl State {
             },
             capacity,
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -300,13 +394,42 @@ impl Kernel {
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
         let plan = self.plan(selected).map_err(PrepareError::Plan)?;
         let preparation = {
-            let state = self.state.lock().expect("kernel state");
-            if let Some(id) = state.unavailable(scope, &plan) {
-                return Err(PrepareError::Unavailable(id));
-            }
-            state.preparation(scope, &plan, self.task_limit)
+            let mut state = self.state.lock().expect("kernel state");
+            self.reserve_preparation(&mut state, scope, &plan)?
         };
         self.prepare_plan(scope, plan, preparation)
+    }
+
+    fn reserve_preparation(
+        &self,
+        state: &mut State,
+        name: &str,
+        plan: &Plan,
+    ) -> Result<Preparation, PrepareError> {
+        if let Some(scope) = state.scopes.get(name) {
+            scope.check_open(name)?;
+            if let Some(id) = scope.unavailable(plan) {
+                return Err(PrepareError::Unavailable(id));
+            }
+            if scope.preparing == self.scope_preparation_limit {
+                return Err(PrepareError::ScopePreparationLimit {
+                    scope: name.to_owned(),
+                    limit: self.scope_preparation_limit,
+                });
+            }
+        }
+        if state.preparing == self.preparation_limit {
+            return Err(PrepareError::PreparationLimit(self.preparation_limit));
+        }
+        let scope = state.scope_or_insert(name, self.scope_limit)?;
+        scope.preparing += 1;
+        let permit = PreparationPermit {
+            state: Arc::downgrade(&self.state),
+            scope: name.to_owned(),
+        };
+        let preparation = scope.preparation(plan, self.task_limit, permit);
+        state.preparing += 1;
+        Ok(preparation)
     }
 
     /// Apply the transitive subset of a valid configuration that can currently run.
@@ -329,27 +452,44 @@ impl Kernel {
             .map(|plan| plan.resolve_available(&available));
         let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
-            state
+            let target = match target {
+                Err(error) if !state.scopes.contains_key(scope) => {
+                    return Err(ReconcileError::Prepare(PrepareError::Plan(error)));
+                }
+                result => result,
+            };
+            let signal = state.events_changed.clone();
+            let current_scope = state
+                .scope_or_insert(scope, self.scope_limit)
+                .map_err(ReconcileError::Prepare)?;
+            if current_scope
                 .observe(scope, available, self.event_capacity)
+                .map_err(ReconcileError::Prepare)?
+            {
+                signal.notify_all();
+            }
+            current_scope
+                .check_open(scope)
                 .map_err(ReconcileError::Prepare)?;
             let (target, suspended) =
                 target.map_err(|error| ReconcileError::Prepare(PrepareError::Plan(error)))?;
-            let unchanged =
-                state
-                    .active
-                    .get(scope)
-                    .map_or(target.startup_order().is_empty(), |current| {
-                        let activity = current.gate.state.lock().expect("call gate");
-                        activity.withdrawn.is_empty()
-                            && current.plan.startup_order() == target.startup_order()
-                    });
+            let unchanged = current_scope.active.as_ref().map_or(
+                target.startup_order().is_empty(),
+                |current| {
+                    let activity = current.gate.state.lock().expect("call gate");
+                    activity.withdrawn.is_empty()
+                        && current.plan.startup_order() == target.startup_order()
+                },
+            );
             if unchanged {
                 return Ok(ReconcileReport {
-                    revision: state.revision(scope),
+                    revision: current_scope.revision(),
                     suspended,
                 });
             }
-            let preparation = state.preparation(scope, &target, self.task_limit);
+            let preparation = self
+                .reserve_preparation(&mut state, scope, &target)
+                .map_err(ReconcileError::Prepare)?;
             (target, suspended, preparation)
         };
         let prepared = self
@@ -366,21 +506,18 @@ impl Kernel {
         &self,
         scope: &str,
         plan: Plan,
-        preparation: Preparation,
+        mut preparation: Preparation,
     ) -> Result<Prepared, PrepareError> {
-        let Preparation {
-            base_revision,
-            mut resources,
-            task_pool,
-        } = preparation;
-        let revision = base_revision
+        let revision = preparation
+            .base_revision
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
         for &id in plan.startup_order() {
-            if resources.contains(id) {
+            if preparation.resources.contains(id) {
                 continue;
             }
+            preparation.permit.check_open()?;
             let manifest = Arc::new(
                 self.catalog
                     .manifest(id)
@@ -397,7 +534,7 @@ impl Kernel {
             let start = &self.startup[id];
             let result = run_component(|| {
                 start(&mut StartContext {
-                    bindings: &resources.bindings,
+                    bindings: &preparation.resources.bindings,
                     component: &mut component,
                     events: &events,
                 })
@@ -411,16 +548,23 @@ impl Kernel {
                 }
                 Ok(())
             });
-            resources.start(component, events.owner);
+            preparation.resources.start(component, events.owner);
             if let Err(reason) = result {
                 return Err(PrepareError::Component {
                     id,
                     reason,
-                    cleanup: resources.finish(),
+                    cleanup: preparation.resources.finish(),
                 });
             }
         }
 
+        preparation.permit.check_open()?;
+        let Preparation {
+            base_revision,
+            resources,
+            task_pool,
+            permit,
+        } = preparation;
         Ok(Prepared {
             owner: Arc::downgrade(&self.identity),
             base_revision,
@@ -434,6 +578,7 @@ impl Kernel {
                 task_pool,
                 gate: Gate::default(),
             }),
+            _permit: permit,
         })
     }
 
@@ -449,34 +594,34 @@ impl Kernel {
     /// kernel.commit(candidate).unwrap();
     /// ```
     pub fn commit(&self, prepared: Prepared) -> Result<u64, CommitError> {
-        let Prepared {
-            owner,
-            base_revision,
-            generation,
-        } = prepared;
-        if !owner
+        let generation = &prepared.generation;
+        if !prepared
+            .owner
             .upgrade()
             .is_some_and(|candidate| Arc::ptr_eq(&self.identity, &candidate))
         {
             return Err(CommitError::ForeignKernel);
         }
         let mut state = self.state.lock().expect("kernel state");
-        let current = state.revision(&generation.scope);
-        if current != base_revision {
+        let scope_state = state
+            .scopes
+            .get_mut(&generation.scope)
+            .expect("reserved scope");
+        if scope_state.phase != ScopePhase::Open {
+            return Err(CommitError::ScopeClosing(generation.scope.clone()));
+        }
+        let current = scope_state.revision();
+        if current != prepared.base_revision {
             return Err(CommitError::Stale {
-                expected: base_revision,
+                expected: prepared.base_revision,
                 current,
             });
         }
-        if let Some(id) = state.unavailable(&generation.scope, &generation.plan) {
+        if let Some(id) = scope_state.unavailable(&generation.plan) {
             return Err(CommitError::Unavailable(id));
         }
-        if state.active.contains_key(&generation.scope) {
-            let pending = state
-                .retired
-                .iter()
-                .filter(|retired| retired.generation.scope == generation.scope)
-                .count();
+        if scope_state.active.is_some() {
+            let pending = scope_state.retired.len();
             if pending >= self.retirement_limit {
                 return Err(CommitError::RetirementBacklog {
                     pending,
@@ -487,13 +632,12 @@ impl Kernel {
         let scope = generation.scope.clone();
         let revision = generation.revision;
         let components = generation.plan.startup_order().to_vec();
-        if let Some(previous) = state
-            .active
-            .insert(generation.scope.clone(), generation.clone())
-        {
-            state.retired.push(Retirement::new(previous, &generation));
+        if let Some(previous) = scope_state.active.replace(generation.clone()) {
+            scope_state
+                .retired
+                .push(Retirement::new(previous, Some(generation)));
         }
-        state.record(
+        scope_state.record(
             CommitEvent {
                 scope,
                 revision,
@@ -502,19 +646,51 @@ impl Kernel {
             },
             self.event_capacity,
         );
+        state.events_changed.notify_all();
         Ok(revision)
     }
 
     pub fn status(&self, scope: &str) -> ScopeStatus {
-        self.state.lock().expect("kernel state").status(scope)
+        self.state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .get(scope)
+            .map_or_else(ScopeStatus::default, Scope::status)
+    }
+
+    /// Revoke the current scope and begin draining its work. Use
+    /// `collect_retired` to finish reclamation and free the scope's slot.
+    pub fn close_scope(&self, name: &str) -> ScopeClosure {
+        let mut state = self.state.lock().expect("kernel state");
+        let Some(scope) = state.scopes.get_mut(name) else {
+            return ScopeClosure::Closed;
+        };
+        if scope.phase == ScopePhase::Open {
+            scope.phase = ScopePhase::Closing;
+            if let Some(active) = scope.active.take() {
+                scope.retired.push(Retirement::new(active, None));
+            }
+        }
+        let report = ScopeClosure::Draining {
+            preparations: scope.preparing,
+            retirements: scope.retired.len(),
+        };
+        state.events_changed.notify_all();
+        report
     }
 
     /// Start from the current committed snapshot and observe later revisions.
     pub fn subscribe(&self, scope: &str) -> (ScopeStatus, EventCursor) {
-        let status = self.status(scope);
+        let state = self.state.lock().expect("kernel state");
+        let current = state.scopes.get(scope);
+        let status = current.map_or_else(ScopeStatus::default, Scope::status);
         let cursor = EventCursor {
             owner: Arc::downgrade(&self.identity),
             scope: scope.to_owned(),
+            incarnation: current
+                .filter(|scope| scope.revision() != 0 || scope.phase != ScopePhase::Open)
+                .map(|scope| Arc::downgrade(&scope.identity)),
             revision: status.revision,
         };
         (status, cursor)
@@ -527,18 +703,32 @@ impl Kernel {
             .upgrade()
             .is_some_and(|owner| Arc::ptr_eq(&self.identity, &owner))
         {
-            return Err(EventError);
+            return Err(EventError::ForeignKernel);
         }
-        Ok(self
-            .state
-            .lock()
-            .expect("kernel state")
-            .poll_scope_events(&cursor.scope, &mut cursor.revision))
+        let state = self.state.lock().expect("kernel state");
+        let Some(scope) = state.scopes.get(&cursor.scope) else {
+            return if cursor.incarnation.is_some() {
+                Err(EventError::ScopeClosed)
+            } else {
+                Ok(EventBatch::Events(Vec::new()))
+            };
+        };
+        if cursor.incarnation.is_some() || scope.revision() != 0 || scope.phase != ScopePhase::Open
+        {
+            let incarnation = Arc::downgrade(&scope.identity);
+            let expected = cursor
+                .incarnation
+                .get_or_insert_with(|| incarnation.clone());
+            if !expected.ptr_eq(&incarnation) || scope.phase != ScopePhase::Open {
+                return Err(EventError::ScopeClosed);
+            }
+        }
+        Ok(scope.poll_events(&mut cursor.revision))
     }
 
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
         let state = self.state.lock().expect("kernel state");
-        let generation = state.active.get(scope)?;
+        let generation = state.scopes.get(scope)?.active.as_ref()?;
         let expected = generation.bindings.get(&S::ID)?;
         let binding = expected.upgrade()?;
         (binding.matches::<S>() && generation.provider_available(binding.component()).is_ok()).then(
@@ -555,7 +745,14 @@ impl Kernel {
     /// The budget applies to waiting for calls and tasks. Instances still held
     /// by another view remain pending. Synchronous cleanup runs to completion.
     pub fn collect_retired(&self, budget: Duration) -> ReapReport {
-        let retired = self.state.lock().expect("kernel state").retired.clone();
+        let retired: Vec<_> = self
+            .state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .values()
+            .flat_map(|scope| scope.retired.iter().cloned())
+            .collect();
         let start = Instant::now();
         let mut cleaned = Vec::new();
         for retired in &retired {
@@ -577,9 +774,12 @@ impl Kernel {
                     task_failures,
                     omitted_task_failures,
                 });
-                self.state
-                    .lock()
-                    .expect("kernel state")
+                let mut state = self.state.lock().expect("kernel state");
+                let scope = state
+                    .scopes
+                    .get_mut(&generation.scope)
+                    .expect("retiring scope");
+                scope
                     .retired
                     .retain(|candidate| !Arc::ptr_eq(&candidate.generation, generation));
             }
@@ -588,8 +788,9 @@ impl Kernel {
             .state
             .lock()
             .expect("kernel state")
-            .retired
-            .iter()
+            .scopes
+            .values()
+            .flat_map(|scope| &scope.retired)
             .map(|retired| {
                 let generation = &retired.generation;
                 let activity = generation.gate.state.lock().expect("call gate");
@@ -606,14 +807,57 @@ impl Kernel {
             cleaned,
             pending: pending_retirements.len(),
             pending_retirements,
+            closed_scopes: self.purge_closed_scopes(),
         }
+    }
+
+    fn purge_closed_scopes(&self) -> Vec<ClosedScope> {
+        let ready: Vec<_> = self
+            .state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .iter()
+            .filter(|(_, scope)| scope.ready_to_purge())
+            .map(|(name, scope)| (name.clone(), scope.identity.clone()))
+            .collect();
+        let mut closed = Vec::new();
+        for (scope, identity) in ready {
+            let messages = {
+                let mut state = self.state.lock().expect("kernel state");
+                let Some(entry) = state.scopes.get_mut(&scope).filter(|entry| {
+                    entry.ready_to_purge() && Arc::ptr_eq(&entry.identity, &identity)
+                }) else {
+                    continue;
+                };
+                entry.phase = ScopePhase::Purging;
+                entry.messages.detach()
+            };
+            let message_drop_failures = messages.purge();
+            let removed = self
+                .state
+                .lock()
+                .expect("kernel state")
+                .scopes
+                .remove(&scope);
+            drop(removed);
+            closed.push(ClosedScope {
+                scope,
+                message_drop_failures,
+            });
+        }
+        closed
     }
 }
 
 impl Drop for Kernel {
     fn drop(&mut self) {
         let state = self.state.lock().expect("kernel state");
-        for generation in state.active.values() {
+        for generation in state
+            .scopes
+            .values()
+            .filter_map(|scope| scope.active.as_ref())
+        {
             generation.gate.close();
             generation
                 .task_pool
@@ -629,12 +873,51 @@ pub struct Prepared {
     owner: Weak<()>,
     base_revision: u64,
     generation: Arc<Generation>,
+    // Drop the private resources before returning the capacity reservation.
+    _permit: PreparationPermit,
 }
 
 struct Preparation {
     base_revision: u64,
     resources: Resources,
     task_pool: Arc<TaskPool>,
+    permit: PreparationPermit,
+}
+
+struct PreparationPermit {
+    state: Weak<Mutex<State>>,
+    scope: String,
+}
+
+impl PreparationPermit {
+    fn check_open(&self) -> Result<(), PrepareError> {
+        let state = self.state.upgrade().expect("owning kernel");
+        state.lock().expect("kernel state").scopes[&self.scope].check_open(&self.scope)
+    }
+}
+
+impl Drop for PreparationPermit {
+    fn drop(&mut self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut state = state.lock().expect("kernel state");
+            state.preparing -= 1;
+            let scope = state.scopes.get_mut(&self.scope).expect("reserved scope");
+            scope.preparing -= 1;
+            if scope.phase == ScopePhase::Open
+                && scope.preparing == 0
+                && scope.active.is_none()
+                && scope.availability.is_none()
+            {
+                state.scopes.remove(&self.scope)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
 }
 
 #[derive(Clone)]
@@ -644,15 +927,14 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn new(generation: Arc<Generation>, replacement: &Generation) -> Self {
+    fn new(generation: Arc<Generation>, replacement: Option<&Generation>) -> Self {
         generation.gate.close();
         let removed: Vec<_> = generation
             .owners
             .iter()
             .filter(|&(id, owner)| {
                 replacement
-                    .owners
-                    .get(id)
+                    .and_then(|generation| generation.owners.get(id))
                     .is_none_or(|new| !Arc::ptr_eq(owner, new))
             })
             .map(|(_, owner)| owner.as_ref())
@@ -832,10 +1114,25 @@ impl Drop for Admission {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct ScopeStatus {
     pub revision: u64,
     pub components: Vec<&'static str>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ScopeClosure {
+    Draining {
+        preparations: usize,
+        retirements: usize,
+    },
+    Closed,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ClosedScope {
+    pub scope: String,
+    pub message_drop_failures: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -858,6 +1155,7 @@ pub struct ReapReport {
     pub cleaned: Vec<RetiredAssembly>,
     pub pending: usize,
     pub pending_retirements: Vec<PendingRetirement>,
+    pub closed_scopes: Vec<ClosedScope>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -886,6 +1184,13 @@ pub struct PendingRetirement {
 pub enum PrepareError {
     Plan(AssemblyError),
     Unavailable(&'static str),
+    ScopeClosing(String),
+    ScopeLimit(usize),
+    PreparationLimit(usize),
+    ScopePreparationLimit {
+        scope: String,
+        limit: usize,
+    },
     Component {
         id: &'static str,
         reason: String,
@@ -899,6 +1204,14 @@ impl fmt::Display for PrepareError {
         match self {
             Self::Plan(error) => error.fmt(f),
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
+            Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
+            Self::ScopeLimit(limit) => write!(f, "kernel scope limit of {limit} reached"),
+            Self::PreparationLimit(limit) => {
+                write!(f, "kernel preparation limit of {limit} reached")
+            }
+            Self::ScopePreparationLimit { scope, limit } => {
+                write!(f, "scope {scope} reached its preparation limit of {limit}")
+            }
             Self::Component {
                 id,
                 reason,
@@ -927,6 +1240,7 @@ impl Error for PrepareError {
 #[derive(Debug, Eq, PartialEq)]
 pub enum CommitError {
     ForeignKernel,
+    ScopeClosing(String),
     Stale { expected: u64, current: u64 },
     Unavailable(&'static str),
     RetirementBacklog { pending: usize, limit: usize },
@@ -936,6 +1250,7 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ForeignKernel => f.write_str("the assembly was prepared by a different kernel"),
+            Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::Stale { expected, current } => write!(
                 f,
                 "expected revision {expected}, but the active revision is {current}"

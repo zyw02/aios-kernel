@@ -25,8 +25,10 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K10 | 成功变更仍重建无关组件，导致内部状态丢失、后台任务中断或资源占用增加 | 留用健康且依赖实例未变的组件。留用实例的句柄和后台任务连续有效 | `unrelated_switch_preserves_instance_handle_and_accounted_background_work`。在途调用测试覆盖传递依赖更换 |
 | K11 | 候选或旧视图仍需访问依赖时，退出清理提前销毁共享实例 | 资源持有包含依赖闭包。待清理报告列出仍被其他视图持有的退役实例，持有结束后逆序回收 | `stale_candidate_releases_shared_dependency_after_its_own_cleanup` |
 | K12 | 未提交或失效实例继续收发通知，或者跨主题读取不兼容的消息 | 校验主题契约、声明权限、作用域和当前实例。撤回时唤醒事件订阅者 | `tests/events.rs` 的契约冲突、跨作用域、实例更换和受管任务等待用例 |
-| K13 | 生产者持续发送导致消息历史无界增长，或者慢订阅者看不到缺口 | 每个作用域和主题各自限制保留条数。返回缺口标记与保留的消息，按序继续读取 | `native_topics_preserve_scope_and_instance_authority_across_commits`。消息体积及总作用域数由宿主管理 |
+| K13 | 生产者持续发送导致消息历史无界增长，或者慢订阅者看不到缺口 | 每个作用域和主题各自限制保留条数。返回缺口标记与保留的消息，按序继续读取 | `native_topics_preserve_scope_and_instance_authority_across_commits`。消息体积由产品约束 |
 | K14 | 被挤出的消息在内核锁内运行析构，重入事件总线时死锁 | 先完成队列更新并释放内核锁，再释放消息 | `evicted_message_payloads_are_dropped_outside_the_kernel_lock` |
+| K15 | 并行准备耗尽资源，或启动失败后的清理尚未完成便接受更多候选 | 启动前按内核及作用域取得候选名额。提交或私有清理完成后归还 | `capacity_counts_startup_until_candidate_cleanup_finishes` |
+| K16 | 作用域关闭后仍接收新工作，或同名重建时旧权限与历史被沿用 | 先撤销准入，等待候选与退役工作结束。完成消息释放后归还作用域名额 | `closing_a_scope_stops_preparation_at_the_next_start_boundary`、`close_revokes_active_services_even_with_a_full_retirement_backlog`、`reopening_a_scope_starts_new_history_and_rejects_previous_authority` 及跨作用域回收用例 |
 
 ## 形式化检查及范围
 

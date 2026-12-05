@@ -19,9 +19,9 @@ pub use message::{
     MessageSubscription, Topic, TopicContract, TopicId,
 };
 pub use runtime::{
-    CleanupFailure, CommitError, Kernel, KernelBuilder, PendingRetirement, PrepareError, Prepared,
-    ReapReport, ReconcileError, ReconcileReport, RetiredAssembly, ScopeStatus, TaskFailure,
-    TaskInfo,
+    CleanupFailure, ClosedScope, CommitError, Kernel, KernelBuilder, PendingRetirement,
+    PrepareError, Prepared, ReapReport, ReconcileError, ReconcileReport, RetiredAssembly,
+    ScopeClosure, ScopeStatus, TaskFailure, TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, ServiceHandle, StartContext, StartResult,

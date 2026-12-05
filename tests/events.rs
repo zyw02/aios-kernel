@@ -3,8 +3,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, CommitEvent, ComponentEvents, EventBatch, Kernel, KernelBuilder, Manifest,
-    MessageError, ReconcileError, ScopeChange, ScopeStatus, Service, ServiceId, Topic, TopicId,
+    AssemblyError, ClosedScope, CommitEvent, ComponentEvents, EventBatch, EventError, Kernel,
+    KernelBuilder, Manifest, MessageError, PrepareError, ReconcileError, ScopeChange, ScopeClosure,
+    ScopeStatus, Service, ServiceId, Topic, TopicId,
 };
 
 struct Update;
@@ -406,4 +407,167 @@ fn evicted_message_payloads_are_dropped_outside_the_kernel_lock() {
     done.recv_timeout(Duration::from_secs(5)).unwrap();
     worker.join().unwrap();
     assert_eq!(*reader.poll().unwrap().messages[0].payload, 77);
+}
+
+#[test]
+fn reopening_a_scope_starts_new_history_and_rejects_previous_authority() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_limit(NonZeroUsize::MIN);
+    register_topics(&mut builder);
+    let kernel = builder.build();
+    let configured = ["reader", "writer"];
+    let (_, mut old_cursor) = kernel.subscribe("main");
+    kernel
+        .commit(kernel.prepare("main", &configured).unwrap())
+        .unwrap();
+    assert!(
+        matches!(kernel.poll_events(&mut old_cursor), Ok(EventBatch::Events(changes)) if changes.len() == 1)
+    );
+    let writer = events::<Writer>(&kernel, "main");
+    let mut old_stream = events::<Reader>(&kernel, "main")
+        .subscribe::<Update>()
+        .unwrap();
+    assert_eq!(writer.publish::<Update>(1), Ok(1));
+    assert_eq!(writer.publish::<Update>(2), Ok(2));
+
+    assert_eq!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining {
+            preparations: 0,
+            retirements: 1
+        }
+    );
+    assert_eq!(
+        kernel.poll_events(&mut old_cursor),
+        Err(EventError::ScopeClosed)
+    );
+    assert_eq!(
+        writer.publish::<Update>(3),
+        Err(MessageError::Inactive("writer"))
+    );
+    assert!(matches!(
+        old_stream.poll(),
+        Err(MessageError::Inactive("reader"))
+    ));
+    let closed = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(
+        closed.closed_scopes,
+        [ClosedScope {
+            scope: "main".into(),
+            message_drop_failures: 0
+        }]
+    );
+    assert_eq!(kernel.status("main"), ScopeStatus::default());
+
+    let prepared = kernel.prepare("main", &configured).unwrap();
+    assert_eq!(
+        kernel.poll_events(&mut old_cursor),
+        Err(EventError::ScopeClosed)
+    );
+    let (_, mut current) = kernel.subscribe("main");
+    assert_eq!(kernel.commit(prepared), Ok(1));
+    assert!(
+        matches!(kernel.poll_events(&mut current), Ok(EventBatch::Events(changes)) if changes.len() == 1 && changes[0].revision == 1)
+    );
+    assert_eq!(
+        kernel.poll_events(&mut old_cursor),
+        Err(EventError::ScopeClosed)
+    );
+    assert_eq!(
+        writer.publish::<Update>(3),
+        Err(MessageError::Inactive("writer"))
+    );
+    let mut stream = events::<Reader>(&kernel, "main")
+        .subscribe::<Update>()
+        .unwrap();
+    assert!(stream.poll().unwrap().messages.is_empty());
+    assert_eq!(
+        events::<Writer>(&kernel, "main").publish::<Update>(4),
+        Ok(1)
+    );
+    assert_eq!(*stream.poll().unwrap().messages[0].payload, 4);
+}
+
+#[test]
+fn closing_scope_retains_its_slot_without_blocking_another_scope_cleanup() {
+    struct Owned;
+    impl Topic for Owned {
+        const ID: TopicId = TopicId {
+            name: "test.scope.owned",
+            major: 1,
+        };
+        type Payload = OnDispose;
+    }
+    struct OnDispose(mpsc::Sender<()>, std::sync::Mutex<mpsc::Receiver<()>>);
+    impl Drop for OnDispose {
+        fn drop(&mut self) {
+            self.0.send(()).unwrap();
+            self.1
+                .get_mut()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            panic!("test message destructor");
+        }
+    }
+
+    let mut builder = KernelBuilder::new();
+    builder.scope_limit(NonZeroUsize::new(2).unwrap());
+    builder
+        .register(
+            Manifest::new("writer")
+                .emits::<Owned>()
+                .provides::<Writer>(0),
+            |ctx| ctx.publish::<Writer>(Box::new(ctx.events())),
+        )
+        .unwrap();
+    let kernel = std::sync::Arc::new(builder.build());
+    kernel
+        .commit(kernel.prepare("main", &["writer"]).unwrap())
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("parallel", &[]).unwrap())
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (finish, resume) = mpsc::channel();
+    events::<Writer>(&kernel, "main")
+        .publish::<Owned>(OnDispose(entered, std::sync::Mutex::new(resume)))
+        .unwrap();
+    assert!(matches!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining { .. }
+    ));
+    assert!(matches!(
+        kernel.close_scope("parallel"),
+        ScopeClosure::Draining { .. }
+    ));
+
+    let collector = kernel.clone();
+    let worker = std::thread::spawn(move || collector.collect_retired(Duration::ZERO));
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        kernel.prepare("other", &[]),
+        Err(PrepareError::ScopeLimit(2))
+    ));
+    assert!(matches!(
+        kernel.prepare("main", &[]),
+        Err(PrepareError::ScopeClosing(_))
+    ));
+    assert_eq!(
+        kernel.collect_retired(Duration::ZERO).closed_scopes,
+        [ClosedScope {
+            scope: "parallel".into(),
+            message_drop_failures: 0
+        }]
+    );
+    assert_eq!(kernel.commit(kernel.prepare("other", &[]).unwrap()), Ok(1));
+    finish.send(()).unwrap();
+    assert_eq!(
+        worker.join().unwrap().closed_scopes,
+        [ClosedScope {
+            scope: "main".into(),
+            message_drop_failures: 1
+        }]
+    );
+    assert_eq!(kernel.close_scope("main"), ScopeClosure::Closed);
 }
