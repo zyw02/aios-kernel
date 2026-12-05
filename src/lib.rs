@@ -38,6 +38,7 @@ pub use runtime::{
     ScopeClosure, ScopeStatus, TaskFailure, TaskInfo,
 };
 pub use service::{
-    CallContext, CallError, ComponentError, ServiceFuture, ServiceHandle, StartContext, StartResult,
+    CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,
+    StartContext, StartResult,
 };
 pub use task::TaskCancellation;

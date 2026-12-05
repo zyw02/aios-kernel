@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::assembly::DependencyRoutes;
+use crate::configuration::ImportRoute;
 use crate::runtime::{Admission, Generation, State};
 use crate::task::{PendingTasks, TaskPool};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
@@ -135,6 +136,14 @@ impl StartContext<'_> {
         self.context().with_dependency_named::<S, R>(name, run)
     }
 
+    /// Inspect and invoke the group's members during startup.
+    pub fn dependency_group<S: Service>(
+        &self,
+        name: &'static str,
+    ) -> Result<impl ExactSizeIterator<Item = DependencyMember<'_, S>>, CallError> {
+        self.context().dependency_group::<S>(name)
+    }
+
     /// Install a declared implementation into the private, prepared assembly.
     pub fn publish<S: Service>(&mut self, service: Box<S::Api>) -> StartResult {
         self.publish_key::<S>(ServiceKey::unnamed(S::ID), service)
@@ -193,7 +202,7 @@ pub struct CallContext<'a> {
     pub(crate) generation: Option<&'a Arc<Generation>>,
 }
 
-impl CallContext<'_> {
+impl<'view> CallContext<'view> {
     /// Dispatch against the same service view as the outer call, including during drain.
     pub fn with_dependency<S: Service, R>(
         &self,
@@ -216,9 +225,7 @@ impl CallContext<'_> {
         key: ServiceKey,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
-        let (target, binding) = self.dependency::<S>(key)?;
-        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, target)?;
-        Ok(run(api, context))
+        self.dependency::<S>(key)?.call(run)
     }
 
     /// Await a declared dependency while keeping the outer call's service view.
@@ -245,20 +252,51 @@ impl CallContext<'_> {
         key: ServiceKey,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
     ) -> Result<R, CallError> {
-        let (target, binding) = self.dependency::<S>(key)?;
-        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, target)?;
-        Ok(run(api, context).await)
+        self.dependency::<S>(key)?.call_async(run).await
     }
 
-    fn dependency<S: Service>(
+    /// Return the declared group in configuration order. Each member has its
+    /// own admission check, so the consumer can stop or continue between calls.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::{DependencyMember, Service, ServiceHandle, ServiceId};
+    /// struct Step;
+    /// impl Service for Step {
+    ///     const ID: ServiceId = ServiceId { name: "step", major: 1 };
+    ///     type Api = ();
+    /// }
+    /// fn keep_member(handle: &ServiceHandle<Step>) -> DependencyMember<'static, Step> {
+    ///     handle.call(|_, ctx| ctx.dependency_group::<Step>("steps").unwrap().next().unwrap())
+    ///         .unwrap()
+    /// }
+    /// ```
+    pub fn dependency_group<S: Service>(
         &self,
-        key: ServiceKey,
-    ) -> Result<(ServiceKey, Arc<Binding>), CallError> {
+        name: &'static str,
+    ) -> Result<impl ExactSizeIterator<Item = DependencyMember<'view, S>> + use<'view, S>, CallError>
+    {
+        let key = ServiceKey::named(S::ID, name);
+        self.require_import::<S>(key, true)?;
+        let bindings = self.bindings;
+        let generation = self.generation;
+        let targets = bindings.routes[self.owner.id][&key]
+            .group_targets()
+            .expect("declared group in the service view");
+        Ok(targets.iter().copied().map(move |target| DependencyMember {
+            bindings,
+            generation,
+            target,
+            requested: target,
+            marker: std::marker::PhantomData,
+        }))
+    }
+
+    fn require_import<S: Service>(&self, key: ServiceKey, group: bool) -> Result<(), CallError> {
         if !self
             .owner
             .imports
             .iter()
-            .any(|import| import.matches::<S>(key))
+            .any(|import| import.matches::<S>(key) && import.is_group() == group)
         {
             return Err(CallError::UndeclaredDependency {
                 component: self.owner.id,
@@ -266,16 +304,28 @@ impl CallContext<'_> {
             }
             .with_name(key.name));
         }
+        Ok(())
+    }
+
+    fn dependency<S: Service>(
+        &self,
+        key: ServiceKey,
+    ) -> Result<DependencyMember<'view, S>, CallError> {
+        self.require_import::<S>(key, false)?;
         let target = self
             .bindings
             .routes
             .get(self.owner.id)
             .and_then(|routes| routes.get(&key))
-            .copied()
+            .and_then(ImportRoute::single_target)
             .unwrap_or(key);
-        let binding = resolve_binding(self.bindings, target)
-            .map_err(|_| CallError::Unavailable(key.service).with_name(key.name))?;
-        Ok((target, binding))
+        Ok(DependencyMember {
+            bindings: self.bindings,
+            generation: self.generation,
+            target,
+            requested: key,
+            marker: std::marker::PhantomData,
+        })
     }
 
     /// Run owned background work under the calling component. Tasks are admitted
@@ -287,6 +337,48 @@ impl CallContext<'_> {
     ) -> Result<(), CallError> {
         let generation = self.generation.ok_or(CallError::TaskOutsideCall)?;
         generation.spawn_task(self.owner.id, name, task)
+    }
+}
+
+/// A declared group's member borrowed from the current service view.
+pub struct DependencyMember<'view, S> {
+    bindings: &'view Bindings,
+    generation: Option<&'view Arc<Generation>>,
+    target: ServiceKey,
+    requested: ServiceKey,
+    marker: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S: Service> DependencyMember<'_, S> {
+    /// The address of the selected provider within this scope.
+    pub fn key(&self) -> ServiceKey {
+        self.target
+    }
+
+    pub fn call<R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        let binding = self.binding()?;
+        let (api, context) =
+            binding.invocation::<S>(self.bindings, self.generation, self.target)?;
+        Ok(run(api, context))
+    }
+
+    pub async fn call_async<R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        let binding = self.binding()?;
+        let (api, context) =
+            binding.invocation::<S>(self.bindings, self.generation, self.target)?;
+        Ok(run(api, context).await)
+    }
+
+    fn binding(&self) -> Result<Arc<Binding>, CallError> {
+        resolve_binding(self.bindings, self.target).map_err(|_| {
+            CallError::Unavailable(self.requested.service).with_name(self.requested.name)
+        })
     }
 }
 

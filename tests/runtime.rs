@@ -712,6 +712,218 @@ fn swapping_dependency_routes_rebuilds_consumers_and_preserves_admitted_views() 
 }
 
 #[test]
+fn a_group_reorders_independently_of_its_providers_and_pins_admitted_order() {
+    let mut builder = KernelBuilder::new();
+    for (name, value) in [("short", "s"), ("long", "long")] {
+        builder
+            .register(
+                Manifest::new(name).provides_named::<Store>(name, 1),
+                move |ctx| ctx.publish_named::<Store>(name, Box::new(value.into())),
+            )
+            .unwrap();
+    }
+    register_store(&mut builder, "unselected-member", "default");
+    builder
+        .register(
+            Manifest::new("view")
+                .uses_group::<Store>("steps", 1)
+                .provides::<View>(0),
+            |ctx| {
+                let size = ctx
+                    .dependency_group::<Store>("steps")?
+                    .try_fold(0, |number, member| {
+                        member.call(|store, _| number * 10 + store.len())
+                    })?;
+                ctx.publish::<View>(Box::new(size))
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let selection = |members: &[Option<&'static str>]| {
+        [
+            ComponentSelection::new("short"),
+            ComponentSelection::new("long"),
+            ComponentSelection::new("unselected-member"),
+            ComponentSelection::new("view").bind_group::<Store>("steps", members),
+        ]
+    };
+    let original = selection(&[Some("short"), Some("long")]);
+    let reversed = selection(&[Some("long"), Some("short")]);
+    let group = ServiceKey::named(Store::ID, "steps");
+    let short = ServiceKey::named(Store::ID, "short");
+    let long = ServiceKey::named(Store::ID, "long");
+    assert_eq!(
+        kernel
+            .plan_configured(&original)
+            .unwrap()
+            .group_targets("view", group),
+        Some([short, long].as_slice())
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &original).unwrap()),
+        Ok(1)
+    );
+    let previous = kernel.registry("scope").unwrap();
+    let short_service = kernel.service_named::<Store>("scope", "short").unwrap();
+    let old = kernel.service::<View>("scope").unwrap();
+    assert_eq!(old.call(|start, _| *start), Ok(14));
+
+    let resume = Arc::new(AtomicBool::new(false));
+    let ready = resume.clone();
+    let mut call = std::pin::pin!(old.call_async(move |_, ctx| {
+        Box::pin(async move {
+            let members = ctx.dependency_group::<Store>("steps")?;
+            poll_fn(|_| {
+                if ready.load(Ordering::Relaxed) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            let mut observed = Vec::new();
+            for member in members {
+                observed.push(
+                    member
+                        .call_async(|store, _| Box::pin(async move { store.clone() }))
+                        .await?,
+                );
+            }
+            Ok::<_, CallError>(observed)
+        })
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&previous, &reversed)
+            .unwrap()
+            .revision,
+        2
+    );
+    let current = kernel.registry("scope").unwrap();
+    assert_eq!(
+        previous.group_targets("view", group),
+        Some([short, long].as_slice())
+    );
+    assert_eq!(
+        current.group_targets("view", group),
+        Some([long, short].as_slice())
+    );
+    assert_eq!(short_service.call(|store, _| store.clone()), Ok("s".into()));
+    assert_eq!(old.call(|_, _| ()), Err(CallError::Retired));
+    let view = kernel.service::<View>("scope").unwrap();
+    assert_eq!(view.call(|start, _| *start), Ok(41));
+    assert_eq!(
+        view.call(|_, ctx| ctx.with_dependency_named::<Store, _>("short", |_, _| ())),
+        Ok(Err(CallError::NamedService {
+            name: "short",
+            error: Box::new(CallError::UndeclaredDependency {
+                component: "view",
+                service: Store::ID,
+            }),
+        }))
+    );
+    resume.store(true, Ordering::Relaxed);
+    assert_eq!(
+        call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(Ok(vec!["s".into(), "long".into()])))
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+
+    let lost = kernel.begin_availability_observation(&current).unwrap();
+    let remaining = ["short", "view", "unselected-member"];
+    let status = kernel.report_availability(lost, &remaining).unwrap();
+    assert_eq!(status.components, ["short", "unselected-member"]);
+    assert_eq!(view.call(|_, _| ()), Err(CallError::Withdrawn("view")));
+    let degraded = kernel.registry("scope").unwrap();
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&degraded, &reversed)
+            .unwrap()
+            .suspended,
+        [
+            Suspension {
+                component: "long",
+                reason: SuspensionReason::Unavailable
+            },
+            Suspension {
+                component: "view",
+                reason: SuspensionReason::WaitingFor("long")
+            },
+        ]
+    );
+}
+
+#[test]
+fn group_plans_validate_members_and_allow_an_explicitly_empty_collection() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(
+            Manifest::new("legacy").provides_named::<Store>("legacy", 0),
+            |ctx| ctx.publish_named::<Store>("legacy", Box::new("legacy".into())),
+        )
+        .unwrap();
+    register_store(&mut builder, "store", "current");
+    builder
+        .register(
+            Manifest::new("consumer").uses_group::<Store>("steps", 1),
+            |ctx| {
+                assert_eq!(ctx.dependency_group::<Store>("steps")?.len(), 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let mut selected = [
+        ComponentSelection::new("legacy"),
+        ComponentSelection::new("consumer"),
+        ComponentSelection::new("store"),
+    ];
+    let group = ServiceKey::named(Store::ID, "steps");
+    assert_eq!(
+        kernel
+            .plan_configured(&selected)
+            .unwrap()
+            .group_targets("consumer", group),
+        Some([].as_slice())
+    );
+    selected[1] = ComponentSelection::new("consumer").bind_group::<Store>("steps", &[]);
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &selected).unwrap()),
+        Ok(1)
+    );
+
+    selected[1] = ComponentSelection::new("consumer").bind_group::<Store>("steps", &[None, None]);
+    assert!(matches!(
+        kernel.plan_configured(&selected),
+        Err(PrepareError::Plan(AssemblyError::DuplicateGroupMember {
+            component: "consumer", member, ..
+        })) if member == ServiceKey::unnamed(Store::ID)
+    ));
+    selected[1] =
+        ComponentSelection::new("consumer").bind_group::<Store>("steps", &[None, Some("legacy")]);
+    assert!(matches!(
+        kernel.plan_configured(&selected),
+        Err(PrepareError::Plan(AssemblyError::NamedService { name: "legacy", error }))
+        if matches!(*error, AssemblyError::VersionMismatch { provider: "legacy", .. })
+    ));
+    selected[1] =
+        ComponentSelection::new("consumer").bind_group::<Store>("steps", &[Some("absent")]);
+    assert!(matches!(
+        kernel.plan_configured(&selected),
+        Err(PrepareError::Plan(AssemblyError::NamedService { name: "absent", error }))
+        if matches!(*error, AssemblyError::MissingService { component: "consumer", .. })
+    ));
+    selected[1] = ComponentSelection::new("consumer").bind_dependency::<Store>(Some("steps"), None);
+    assert!(matches!(
+        kernel.plan_configured(&selected),
+        Err(PrepareError::Plan(AssemblyError::DependencyKindConflict { component: "consumer", key }))
+        if key == group
+    ));
+}
+
+#[test]
 fn optional_dependency_routes_keep_their_targets_after_provider_loss() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "default", "default");

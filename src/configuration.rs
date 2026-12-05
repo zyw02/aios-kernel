@@ -6,7 +6,36 @@ use std::sync::Arc;
 use crate::{Service, ServiceKey};
 
 pub(crate) type Configurations = BTreeMap<&'static str, Configuration>;
-pub(crate) type ImportRoutes = BTreeMap<ServiceKey, ServiceKey>;
+pub(crate) type ImportRoutes = BTreeMap<ServiceKey, ImportRoute>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ImportRoute {
+    Single(ServiceKey),
+    Group(Vec<ServiceKey>),
+}
+
+impl ImportRoute {
+    pub(crate) fn targets(&self) -> &[ServiceKey] {
+        match self {
+            Self::Single(key) => std::slice::from_ref(key),
+            Self::Group(keys) => keys,
+        }
+    }
+
+    pub(crate) fn single_target(&self) -> Option<ServiceKey> {
+        match self {
+            Self::Single(key) => Some(*key),
+            Self::Group(_) => None,
+        }
+    }
+
+    pub(crate) fn group_targets(&self) -> Option<&[ServiceKey]> {
+        match self {
+            Self::Single(_) => None,
+            Self::Group(keys) => Some(keys),
+        }
+    }
+}
 
 /// Select a component for a native assembly, with its configuration if required.
 #[derive(Clone, Debug)]
@@ -56,12 +85,31 @@ impl<'a> ComponentSelection<'a> {
         } else {
             self.routes.insert(
                 import,
-                ServiceKey {
+                ImportRoute::Single(ServiceKey {
                     name: provided,
                     ..import
-                },
+                }),
             );
         }
+        self
+    }
+
+    /// Select the ordered members of a declared service group. Each address
+    /// uses the group's interface. `None` denotes the unnamed address.
+    pub fn bind_group<S: Service>(
+        mut self,
+        group: &'static str,
+        members: &[Option<&'static str>],
+    ) -> Self {
+        let targets = members
+            .iter()
+            .map(|&name| ServiceKey {
+                service: S::ID,
+                name,
+            })
+            .collect();
+        self.routes
+            .insert(ServiceKey::named(S::ID, group), ImportRoute::Group(targets));
         self
     }
 

@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::configuration::ImportRoutes;
+use crate::configuration::{ImportRoute, ImportRoutes};
 use crate::{Topic, TopicContract, TopicId};
 
 /// The stable name and major version of a service interface.
@@ -115,6 +115,7 @@ impl Export {
 pub struct Import {
     contract: Contract,
     required: bool,
+    group: bool,
 }
 
 impl Import {
@@ -122,6 +123,7 @@ impl Import {
         Self {
             contract: Contract::of::<S>(None, minimum_minor),
             required: true,
+            group: false,
         }
     }
 
@@ -129,6 +131,7 @@ impl Import {
         Self {
             contract: Contract::of::<S>(Some(name), minimum_minor),
             required: true,
+            group: false,
         }
     }
 
@@ -136,6 +139,7 @@ impl Import {
         Self {
             contract: Contract::of::<S>(None, minimum_minor),
             required: false,
+            group: false,
         }
     }
 
@@ -143,6 +147,16 @@ impl Import {
         Self {
             contract: Contract::of::<S>(Some(name), minimum_minor),
             required: false,
+            group: false,
+        }
+    }
+
+    /// Each selected group member is required. An unconfigured group is empty.
+    pub fn group<S: Service>(name: &'static str, minimum_minor: u16) -> Self {
+        Self {
+            contract: Contract::of::<S>(Some(name), minimum_minor),
+            required: true,
+            group: true,
         }
     }
 
@@ -160,6 +174,10 @@ impl Import {
 
     pub fn is_required(self) -> bool {
         self.required
+    }
+
+    pub fn is_group(self) -> bool {
+        self.group
     }
 
     pub(crate) fn matches<S: Service>(self, key: ServiceKey) -> bool {
@@ -229,6 +247,12 @@ impl Manifest {
         self
     }
 
+    /// Use an ordered set of services selected by scope configuration.
+    pub fn uses_group<S: Service>(mut self, name: &'static str, minimum_minor: u16) -> Self {
+        self.imports.push(Import::group::<S>(name, minimum_minor));
+        self
+    }
+
     pub fn emits<T: Topic>(mut self) -> Self {
         self.emits.push(TopicContract::of::<T>());
         self
@@ -267,6 +291,18 @@ impl Catalog {
     pub fn register(&mut self, manifest: Manifest) -> Result<(), AssemblyError> {
         if self.manifests.contains_key(manifest.id) {
             return Err(AssemblyError::DuplicateComponent(manifest.id));
+        }
+        let mut shapes = BTreeMap::new();
+        for import in &manifest.imports {
+            if shapes
+                .insert(import.key(), import.group)
+                .is_some_and(|group| group != import.group)
+            {
+                return Err(AssemblyError::DependencyKindConflict {
+                    component: manifest.id,
+                    key: import.key(),
+                });
+            }
         }
         let mut services = BTreeMap::new();
         for contract in manifest
@@ -342,20 +378,40 @@ impl Catalog {
             if manifests.insert(manifest.id, manifest).is_some() {
                 return Err(AssemblyError::DuplicateSelection(manifest.id));
             }
-            if let Some(overrides) = overrides.filter(|routes| !routes.is_empty()) {
-                for &key in overrides.keys() {
-                    if !manifest
-                        .imports
-                        .iter()
-                        .any(|import| import.contract.key == key)
-                    {
-                        return Err(AssemblyError::UndeclaredDependencyRoute {
+            let mut component_routes = overrides.cloned().unwrap_or_default();
+            for (&key, route) in &component_routes {
+                let import = manifest
+                    .imports
+                    .iter()
+                    .find(|import| import.key() == key)
+                    .ok_or(AssemblyError::UndeclaredDependencyRoute {
+                        component: manifest.id,
+                        key,
+                    })?;
+                if import.group != matches!(route, ImportRoute::Group(_)) {
+                    return Err(AssemblyError::DependencyKindConflict {
+                        component: manifest.id,
+                        key,
+                    });
+                }
+                if let ImportRoute::Group(targets) = route {
+                    let mut seen = BTreeSet::new();
+                    if let Some(&member) = targets.iter().find(|&&member| !seen.insert(member)) {
+                        return Err(AssemblyError::DuplicateGroupMember {
                             component: manifest.id,
-                            key,
+                            group: key,
+                            member,
                         });
                     }
                 }
-                routes.insert(manifest.id, overrides.clone());
+            }
+            for import in manifest.imports.iter().filter(|import| import.group) {
+                component_routes
+                    .entry(import.key())
+                    .or_insert_with(|| ImportRoute::Group(Vec::new()));
+            }
+            if !component_routes.is_empty() {
+                routes.insert(manifest.id, component_routes);
             }
         }
 
@@ -393,34 +449,38 @@ impl Catalog {
         let mut dependencies = BTreeMap::new();
         for (&component, manifest) in &manifests {
             let mut upstream = DependencyEdges::new();
-            for &Import { contract, required } in &manifest.imports {
-                let target = routes
+            for &Import {
+                contract, required, ..
+            } in &manifest.imports
+            {
+                let targets = routes
                     .get(component)
                     .and_then(|routes| routes.get(&contract.key))
-                    .copied()
-                    .unwrap_or(contract.key);
-                let Some(binding) = bindings.get_mut(&target) else {
-                    if required {
-                        return Err(AssemblyError::MissingService {
+                    .map_or(std::slice::from_ref(&contract.key), ImportRoute::targets);
+                for &target in targets {
+                    let Some(binding) = bindings.get_mut(&target) else {
+                        if required {
+                            return Err(AssemblyError::MissingService {
+                                component,
+                                service: target.service,
+                            }
+                            .with_name(target.name));
+                        }
+                        continue;
+                    };
+                    if binding.offered_minor < contract.minor {
+                        return Err(AssemblyError::VersionMismatch {
                             component,
+                            provider: binding.provider,
                             service: target.service,
+                            required_minor: contract.minor,
+                            offered_minor: binding.offered_minor,
                         }
                         .with_name(target.name));
                     }
-                    continue;
-                };
-                if binding.offered_minor < contract.minor {
-                    return Err(AssemblyError::VersionMismatch {
-                        component,
-                        provider: binding.provider,
-                        service: target.service,
-                        required_minor: contract.minor,
-                        offered_minor: binding.offered_minor,
-                    }
-                    .with_name(target.name));
+                    binding.record_consumer(component, contract.minor, required);
+                    *upstream.entry(binding.provider).or_default() |= required;
                 }
-                binding.record_consumer(component, contract.minor, required);
-                *upstream.entry(binding.provider).or_default() |= required;
             }
             dependencies.insert(component, upstream);
         }
@@ -501,7 +561,12 @@ impl Plan {
 
     /// Return the explicitly configured address for an import, if it was changed.
     pub fn dependency_target(&self, component: &str, declared: ServiceKey) -> Option<ServiceKey> {
-        self.routes.get(component)?.get(&declared).copied()
+        self.routes.get(component)?.get(&declared)?.single_target()
+    }
+
+    /// Return the declared group's ordered addresses, including an empty group.
+    pub fn group_targets(&self, component: &str, declared: ServiceKey) -> Option<&[ServiceKey]> {
+        self.routes.get(component)?.get(&declared)?.group_targets()
     }
 
     pub(crate) fn dependencies(&self, component: &str) -> Option<&DependencyEdges> {
@@ -641,6 +706,15 @@ pub enum AssemblyError {
         component: &'static str,
         key: ServiceKey,
     },
+    DependencyKindConflict {
+        component: &'static str,
+        key: ServiceKey,
+    },
+    DuplicateGroupMember {
+        component: &'static str,
+        group: ServiceKey,
+        member: ServiceKey,
+    },
     ConflictingProviders {
         service: ServiceId,
         first: &'static str,
@@ -698,6 +772,22 @@ impl fmt::Display for AssemblyError {
             Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
             Self::UndeclaredDependencyRoute { component, key } => {
                 write!(f, "component {component} has no import for {key}")
+            }
+            Self::DependencyKindConflict { component, key } => {
+                write!(
+                    f,
+                    "component {component} uses {key} as both a single dependency and a group"
+                )
+            }
+            Self::DuplicateGroupMember {
+                component,
+                group,
+                member,
+            } => {
+                write!(
+                    f,
+                    "component {component} selects {member} more than once in {group}"
+                )
             }
             Self::ConflictingProviders {
                 service,

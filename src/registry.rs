@@ -57,7 +57,12 @@ impl RegistrySnapshot {
 
     /// Return the explicitly configured address for an import in this snapshot.
     pub fn dependency_target(&self, component: &str, declared: ServiceKey) -> Option<ServiceKey> {
-        self.routes.get(component)?.get(&declared).copied()
+        self.routes.get(component)?.get(&declared)?.single_target()
+    }
+
+    /// Return the published group's ordered addresses, including an empty group.
+    pub fn group_targets(&self, component: &str, declared: ServiceKey) -> Option<&[ServiceKey]> {
+        self.routes.get(component)?.get(&declared)?.group_targets()
     }
 }
 
