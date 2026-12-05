@@ -5,7 +5,7 @@ use crate::assembly::DependencyRoutes;
 use crate::configuration::{Configuration, Configurations};
 use crate::exclusive::ExclusiveLease;
 use crate::runtime::run_component;
-use crate::service::{Binding, Bindings, Cleanup, Started};
+use crate::service::{Binding, Bindings, Cleanup, ServiceAccess, Started};
 use crate::task::{InstanceId, TaskOwner};
 use crate::{CallContext, CleanupFailure, Manifest, Plan, ServiceKey};
 
@@ -144,7 +144,7 @@ impl Resources {
                     cleanup(CallContext {
                         owner: &instance.manifest,
                         bindings: &self.bindings,
-                        generation: None,
+                        access: ServiceAccess::Cleaning,
                     })
                 }) {
                     failures.push(CleanupFailure {

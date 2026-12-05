@@ -2127,6 +2127,220 @@ fn startup_failure_returns_already_reserved_tasks_to_the_scope() {
 }
 
 #[test]
+fn critical_activation_failure_revokes_reused_services_and_private_dependency_access() {
+    struct Watch;
+    impl Service for Watch {
+        const ID: ServiceId = ServiceId {
+            name: "test.watch",
+            major: 1,
+        };
+        type Api = aios_kernel::ComponentEvents;
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (fail, failure) = mpsc::channel::<()>();
+    let failure = Mutex::new(Some(failure));
+    let (start, starting) = mpsc::channel();
+    let (continue_start, continue_preparing) = mpsc::channel::<()>();
+    let continue_preparing = Mutex::new(continue_preparing);
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+            if let Some(failure) = failure.lock().unwrap().take() {
+                ctx.spawn_critical_on_activation("listener", move |_| {
+                    failure.recv_timeout(timeout)?;
+                    Err("listener stopped".into())
+                })?;
+            }
+            ctx.publish::<Store>(Box::new("value".into()))
+        })
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("watch")
+                .observes_lifecycle()
+                .provides::<Watch>(0),
+            |ctx| ctx.publish::<Watch>(Box::new(ctx.events())),
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(1)),
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("probe").requires::<Store>(1), move |ctx| {
+            start.send(())?;
+            continue_preparing.lock().unwrap().recv_timeout(timeout)?;
+            ctx.with_dependency::<Store, _>(|_, _| panic!("entered the failed service"))?;
+            Ok(())
+        })
+        .unwrap();
+    builder
+        .register(Manifest::new("extra"), |_| Ok(()))
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(
+            kernel
+                .prepare("scope", &["store", "view", "watch", "extra"])
+                .unwrap()
+        ),
+        Ok(1)
+    );
+    let view = kernel.service::<View>("scope").unwrap();
+    let store = kernel.service::<Store>("scope").unwrap();
+    let watch = kernel.service::<Watch>("scope").unwrap();
+    let mut lifecycle = watch
+        .call(|events, _| events.subscribe_lifecycle())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(lifecycle.poll().unwrap(), EventBatch::Events(_)));
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let resume = ready.clone();
+    let mut old_call = std::pin::pin!(view.call_async(move |_, call| {
+        Box::pin(async move {
+            poll_fn(|_| {
+                if resume.load(Ordering::Relaxed) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            call.with_dependency::<Store, _>(|_, _| ())
+        })
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(old_call.as_mut().poll(&mut context).is_pending());
+
+    let desired = ["store", "view", "watch"];
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &desired).unwrap()),
+        Ok(2)
+    );
+    lifecycle.poll().unwrap();
+    let stale = kernel.prepare("scope", &desired).unwrap();
+    std::thread::scope(|threads| {
+        let candidate =
+            threads.spawn(|| kernel.prepare("scope", &["store", "view", "watch", "probe"]));
+        starting.recv_timeout(timeout).unwrap();
+        fail.send(()).unwrap();
+        let EventBatch::Events(events) = lifecycle.wait(timeout).unwrap() else {
+            panic!("expected the critical task failure as a lifecycle event");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].revision, 3);
+        assert_eq!(events[0].components, ["watch"]);
+        assert!(matches!(
+            &events[0].change,
+            ScopeChange::CriticalTaskFailure { failure, withdrawn }
+            if failure.task.name == "listener"
+                && failure.reason == "listener stopped"
+                && withdrawn == &["store", "view"]
+        ));
+
+        continue_start.send(()).unwrap();
+        assert!(matches!(
+            candidate.join().unwrap(),
+            Err(PrepareError::Component { id: "probe", reason, .. })
+                if reason == CallError::Withdrawn("store").to_string()
+        ));
+    });
+    assert_eq!(store.call(|_, _| ()), Err(CallError::Withdrawn("store")));
+    assert_eq!(view.call(|_, _| ()), Err(CallError::Withdrawn("view")));
+    assert!(kernel.service::<Store>("scope").is_none());
+    ready.store(true, Ordering::Relaxed);
+    assert_eq!(
+        old_call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(Err(CallError::Withdrawn("store"))))
+    );
+    assert_eq!(
+        kernel.commit(stale),
+        Err(CommitError::Stale {
+            expected: 2,
+            current: 3
+        })
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&snapshot, &desired.map(ComponentSelection::new))
+            .unwrap()
+            .revision,
+        4
+    );
+    assert!(kernel.service::<Store>("scope").is_some());
+    assert!(kernel.service::<View>("scope").is_some());
+    let reaped = kernel.collect_retired(timeout);
+    assert_eq!(reaped.pending, 0);
+    assert_eq!(
+        reaped
+            .cleaned
+            .iter()
+            .map(|entry| entry.task_failures.len())
+            .sum::<usize>(),
+        1
+    );
+}
+
+#[test]
+fn retired_critical_task_failure_leaves_a_replacement_with_the_same_id_active() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            |ctx, text: &String| ctx.publish::<Store>(Box::new(text.clone())),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let old = [ComponentSelection::configured("store", String::from("old"))];
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &old).unwrap()),
+        Ok(1)
+    );
+    let store = kernel.service::<Store>("scope").unwrap();
+    let (started, ready) = mpsc::channel();
+    let (fail, failure) = mpsc::channel::<()>();
+    let timeout = Duration::from_secs(5);
+    store
+        .call(|_, ctx| {
+            ctx.spawn_critical_task("old monitor", move |_| {
+                started.send(())?;
+                failure.recv_timeout(timeout)?;
+                panic!("old monitor failed after replacement");
+            })
+        })
+        .unwrap()
+        .unwrap();
+    ready.recv_timeout(timeout).unwrap();
+    let new = [ComponentSelection::configured("store", String::from("new"))];
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &new).unwrap()),
+        Ok(2)
+    );
+    let (_, mut cursor) = kernel.subscribe("scope");
+    fail.send(()).unwrap();
+    let report = kernel.collect_retired(timeout);
+    assert_eq!(report.pending, 0);
+    assert_eq!(
+        report.cleaned[0].task_failures[0].reason,
+        "component panicked: old monitor failed after replacement"
+    );
+    assert_eq!(
+        kernel.poll_events(&mut cursor).unwrap(),
+        EventBatch::Events(vec![])
+    );
+    assert_eq!(kernel.status("scope").revision, 2);
+    let replacement = kernel.service::<Store>("scope").unwrap();
+    assert_eq!(replacement.call(|value, _| value.clone()), Ok("new".into()));
+}
+
+#[test]
 fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_finish() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let observed = log.clone();

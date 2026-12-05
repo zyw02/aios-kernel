@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Weak;
 
-use crate::ScopeStatus;
+use crate::{ScopeStatus, TaskFailure};
 
 /// A scope revision that has already become visible to service lookups.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,6 +17,10 @@ pub struct CommitEvent {
 pub enum ScopeChange {
     Assembly,
     Withdrawal(Vec<&'static str>),
+    CriticalTaskFailure {
+        failure: TaskFailure,
+        withdrawn: Vec<&'static str>,
+    },
 }
 
 /// A non-blocking subscription to one scope's committed changes.

@@ -588,7 +588,7 @@ impl Plan {
         mut self,
         available: &BTreeSet<&str>,
     ) -> (Self, Vec<Suspension>) {
-        let suspended = self.suspensions(available);
+        let suspended = self.suspensions(|component| available.contains(component));
         let blocked: BTreeSet<_> = suspended.iter().map(|item| item.component).collect();
         self.ordered
             .retain(|component| !blocked.contains(component));
@@ -606,11 +606,11 @@ impl Plan {
         (self, suspended)
     }
 
-    pub(crate) fn suspensions(&self, available: &BTreeSet<&str>) -> Vec<Suspension> {
+    pub(crate) fn suspensions(&self, available: impl Fn(&str) -> bool) -> Vec<Suspension> {
         let mut eligible = BTreeSet::new();
         let mut suspended = Vec::new();
         for &component in &self.ordered {
-            let reason = if !available.contains(component) {
+            let reason = if !available(component) {
                 SuspensionReason::Unavailable
             } else if let Some(dependency) = self.dependencies[component]
                 .iter()

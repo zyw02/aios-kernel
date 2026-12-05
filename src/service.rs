@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::assembly::DependencyRoutes;
 use crate::configuration::ImportRoute;
 use crate::runtime::{Admission, Generation, State};
-use crate::task::{PendingTasks, TaskPool};
+use crate::task::{PendingTasks, TaskOwner, TaskPool};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
@@ -35,7 +35,15 @@ impl Bindings {
 
 pub(crate) struct Binding {
     owner: Arc<Manifest>,
+    instance: Arc<TaskOwner>,
     service: Box<dyn Any + Send + Sync>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ServiceAccess<'view> {
+    Committed(&'view Arc<Generation>),
+    Preparing,
+    Cleaning,
 }
 
 impl Binding {
@@ -53,14 +61,20 @@ impl Binding {
     fn invocation<'call, S: Service>(
         &'call self,
         bindings: &'call Bindings,
-        generation: Option<&'call Arc<Generation>>,
+        access: ServiceAccess<'call>,
         key: ServiceKey,
     ) -> Result<(&'call S::Api, CallContext<'call>), CallError> {
         if !self.matches::<S>(key) {
             return Err(CallError::InterfaceMismatch(key.service).with_name(key.name));
         }
-        if let Some(generation) = generation {
-            generation.provider_available(self.component())?;
+        match access {
+            ServiceAccess::Committed(generation) => {
+                generation.provider_available(self.component())?
+            }
+            ServiceAccess::Preparing if self.instance.is_cancelled() => {
+                return Err(CallError::Withdrawn(self.component()));
+            }
+            _ => {}
         }
         let api = self
             .service
@@ -71,7 +85,7 @@ impl Binding {
             CallContext {
                 owner: &self.owner,
                 bindings,
-                generation,
+                access,
             },
         ))
     }
@@ -118,7 +132,17 @@ impl StartContext<'_> {
         task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         self.pending_tasks
-            .add(self.task_pool, &self.events.owner, name, task)
+            .add(self.task_pool, &self.events.owner, name, false, task)
+    }
+
+    /// A managed activation task whose error or panic withdraws its instance.
+    pub fn spawn_critical_on_activation(
+        &mut self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        self.pending_tasks
+            .add(self.task_pool, &self.events.owner, name, true, task)
     }
 
     pub fn with_dependency<S: Service, R>(
@@ -173,6 +197,7 @@ impl StartContext<'_> {
         };
         entry.insert(Arc::new(Binding {
             owner: manifest.clone(),
+            instance: self.events.owner.clone(),
             service: Box::new(service),
         }));
         Ok(())
@@ -190,7 +215,7 @@ impl StartContext<'_> {
         CallContext {
             owner: &self.component.manifest,
             bindings: self.bindings,
-            generation: None,
+            access: ServiceAccess::Preparing,
         }
     }
 }
@@ -199,7 +224,7 @@ impl StartContext<'_> {
 pub struct CallContext<'a> {
     pub(crate) owner: &'a Manifest,
     pub(crate) bindings: &'a Bindings,
-    pub(crate) generation: Option<&'a Arc<Generation>>,
+    pub(crate) access: ServiceAccess<'a>,
 }
 
 impl<'view> CallContext<'view> {
@@ -278,13 +303,13 @@ impl<'view> CallContext<'view> {
         let key = ServiceKey::named(S::ID, name);
         self.require_import::<S>(key, true)?;
         let bindings = self.bindings;
-        let generation = self.generation;
+        let access = self.access;
         let targets = bindings.routes[self.owner.id][&key]
             .group_targets()
             .expect("declared group in the service view");
         Ok(targets.iter().copied().map(move |target| DependencyMember {
             bindings,
-            generation,
+            access,
             target,
             requested: target,
             marker: std::marker::PhantomData,
@@ -321,7 +346,7 @@ impl<'view> CallContext<'view> {
             .unwrap_or(key);
         Ok(DependencyMember {
             bindings: self.bindings,
-            generation: self.generation,
+            access: self.access,
             target,
             requested: key,
             marker: std::marker::PhantomData,
@@ -335,15 +360,30 @@ impl<'view> CallContext<'view> {
         name: &str,
         task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
-        let generation = self.generation.ok_or(CallError::TaskOutsideCall)?;
-        generation.spawn_task(self.owner.id, name, task)
+        let ServiceAccess::Committed(generation) = self.access else {
+            return Err(CallError::TaskOutsideCall);
+        };
+        generation.spawn_task(self.owner.id, name, false, task)
+    }
+
+    /// Run a task whose error or panic withdraws this component instance and
+    /// the components that require it in each affected service view.
+    pub fn spawn_critical_task(
+        &self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        let ServiceAccess::Committed(generation) = self.access else {
+            return Err(CallError::TaskOutsideCall);
+        };
+        generation.spawn_task(self.owner.id, name, true, task)
     }
 }
 
 /// A declared group's member borrowed from the current service view.
 pub struct DependencyMember<'view, S> {
     bindings: &'view Bindings,
-    generation: Option<&'view Arc<Generation>>,
+    access: ServiceAccess<'view>,
     target: ServiceKey,
     requested: ServiceKey,
     marker: std::marker::PhantomData<fn() -> S>,
@@ -360,8 +400,7 @@ impl<S: Service> DependencyMember<'_, S> {
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
         let binding = self.binding()?;
-        let (api, context) =
-            binding.invocation::<S>(self.bindings, self.generation, self.target)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.access, self.target)?;
         Ok(run(api, context))
     }
 
@@ -370,8 +409,7 @@ impl<S: Service> DependencyMember<'_, S> {
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
     ) -> Result<R, CallError> {
         let binding = self.binding()?;
-        let (api, context) =
-            binding.invocation::<S>(self.bindings, self.generation, self.target)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.access, self.target)?;
         Ok(run(api, context).await)
     }
 
@@ -415,8 +453,11 @@ impl<S: Service> ServiceHandle<S> {
         let admission = self.admit()?;
         let generation = admission.generation();
         let binding = resolve_binding(&generation.bindings, self.key)?;
-        let (api, context) =
-            binding.invocation::<S>(&generation.bindings, Some(generation), self.key)?;
+        let (api, context) = binding.invocation::<S>(
+            &generation.bindings,
+            ServiceAccess::Committed(generation),
+            self.key,
+        )?;
         Ok(run(api, context))
     }
 
@@ -445,8 +486,11 @@ impl<S: Service> ServiceHandle<S> {
         let admission = self.admit()?;
         let generation = admission.generation();
         let binding = resolve_binding(&generation.bindings, self.key)?;
-        let (api, context) =
-            binding.invocation::<S>(&generation.bindings, Some(generation), self.key)?;
+        let (api, context) = binding.invocation::<S>(
+            &generation.bindings,
+            ServiceAccess::Committed(generation),
+            self.key,
+        )?;
         Ok(run(api, context).await)
     }
 

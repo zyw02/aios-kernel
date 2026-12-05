@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::message::WakeBatch;
 use crate::resource::Resources;
-use crate::runtime::run_component;
+use crate::runtime::{State, run_component};
 use crate::{CallError, Plan, StartResult, TaskFailure, TaskInfo};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -18,10 +19,18 @@ pub(crate) struct InstanceId {
 pub(crate) struct TaskOwner {
     pub(crate) id: InstanceId,
     cancelled: AtomicBool,
+    state: Weak<Mutex<State>>,
+    scope: Arc<str>,
 }
 
 impl TaskOwner {
-    pub(crate) fn new(component: &'static str, revision: u64, preparation: u64) -> Self {
+    pub(crate) fn new(
+        component: &'static str,
+        revision: u64,
+        preparation: u64,
+        state: Weak<Mutex<State>>,
+        scope: Arc<str>,
+    ) -> Self {
         Self {
             id: InstanceId {
                 component,
@@ -29,6 +38,8 @@ impl TaskOwner {
                 preparation,
             },
             cancelled: AtomicBool::new(false),
+            state,
+            scope,
         }
     }
 
@@ -64,6 +75,7 @@ impl TaskPool {
         self: &Arc<Self>,
         owner: &Arc<TaskOwner>,
         name: &str,
+        critical: bool,
     ) -> Result<TaskTicket, CallError> {
         let mut state = self.state.lock().expect("task pool");
         if owner.cancelled.load(Ordering::Relaxed) {
@@ -92,6 +104,7 @@ impl TaskPool {
             id,
             pool: self.clone(),
             owner: owner.clone(),
+            critical,
             failure: None,
         })
     }
@@ -165,9 +178,10 @@ impl PendingTasks {
         pool: &Arc<TaskPool>,
         owner: &Arc<TaskOwner>,
         name: &str,
+        critical: bool,
         task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
-        let ticket = pool.add(owner, name)?;
+        let ticket = pool.add(owner, name, critical)?;
         self.queued.push((Box::new(task), ticket));
         Ok(())
     }
@@ -218,7 +232,8 @@ pub(crate) struct TaskTicket {
     id: u64,
     pool: Arc<TaskPool>,
     owner: Arc<TaskOwner>,
-    pub(crate) failure: Option<String>,
+    critical: bool,
+    failure: Option<String>,
 }
 
 impl TaskTicket {
@@ -226,6 +241,29 @@ impl TaskTicket {
         TaskCancellation {
             pool: &self.pool,
             owner: &self.owner,
+        }
+    }
+
+    fn report_critical_failure(&self, wakes: &mut WakeBatch) {
+        if self.critical
+            && let Some(reason) = &self.failure
+            && let Some(state) = self.owner.state.upgrade()
+        {
+            let task = self.pool.state.lock().expect("task pool").tasks[&self.id]
+                .1
+                .clone();
+            state
+                .lock()
+                .expect("kernel state")
+                .report_critical_task_failure(
+                    &self.owner.scope,
+                    &self.owner,
+                    TaskFailure {
+                        task,
+                        reason: reason.clone(),
+                    },
+                    wakes,
+                );
         }
     }
 
@@ -255,8 +293,17 @@ struct TaskLease<F> {
 }
 
 impl<F: for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult> TaskLease<F> {
-    fn run(mut self) {
-        self.ticket.failure = run_component(|| (self.task)(self.ticket.cancellation())).err();
+    fn run(self) {
+        let Self {
+            task,
+            _resources: resources,
+            mut ticket,
+        } = self;
+        let mut wakes = WakeBatch::default();
+        ticket.failure = run_component(|| task(ticket.cancellation())).err();
+        ticket.report_critical_failure(&mut wakes);
+        drop(resources);
+        drop(ticket);
     }
 }
 
