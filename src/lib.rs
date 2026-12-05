@@ -17,7 +17,7 @@ mod task;
 
 pub use assembly::{
     AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceBinding,
-    ServiceConsumer, ServiceId, ServiceKey, Suspension, SuspensionReason,
+    ServiceConsumer, ServiceId, ServiceKey, ServiceReference, Suspension, SuspensionReason,
 };
 pub use availability::{AvailabilityError, AvailabilityObservation};
 pub use component_batch::{ComponentBatch, UnregisterError};

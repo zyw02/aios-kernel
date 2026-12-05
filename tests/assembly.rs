@@ -1,5 +1,6 @@
 use aios_kernel::{
-    AssemblyError, Catalog, Manifest, Service, ServiceConsumer, ServiceId, ServiceKey,
+    AssemblyError, Catalog, ComponentSelection, Manifest, Service, ServiceConsumer, ServiceId,
+    ServiceKey, ServiceReference,
 };
 
 struct Store;
@@ -32,6 +33,47 @@ fn catalog(manifests: impl IntoIterator<Item = Manifest>) -> Catalog {
         catalog.register(manifest).unwrap();
     }
     catalog
+}
+
+#[test]
+fn borrowed_route_names_are_checked_against_registered_contracts() {
+    let catalog = catalog([
+        Manifest::new("consumer")
+            .requires_named::<Store>("slot", 1)
+            .uses_group::<Store>("group", 1),
+        Manifest::new("other").provides_named::<Index>("export", 1),
+        Manifest::new("store").provides_named::<Store>("existing", 1),
+    ]);
+    let reference = ServiceReference {
+        interface: Store::ID.name,
+        major: 1,
+        name: Some("slot"),
+    };
+    let choice = ComponentSelection::new("consumer");
+    assert!(matches!(
+        choice.clone().bind_dependency_by_name(
+            &catalog,
+            ServiceReference {
+                major: 2,
+                ..reference
+            },
+            Some("existing"),
+        ),
+        Err(AssemblyError::UnknownImportAddress {
+            component: "consumer",
+            major: 2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        choice.clone().bind_dependency_by_name(&catalog, reference, Some("export")),
+        Err(AssemblyError::UnknownExportAddress { service: Store::ID, name }) if name == "export"
+    ));
+    assert!(matches!(
+        choice.bind_group_by_name(&catalog, reference, &[Some("existing")]),
+        Err(AssemblyError::DependencyKindConflict { component: "consumer", key })
+            if key == ServiceKey::named(Store::ID, "slot")
+    ));
 }
 
 #[test]

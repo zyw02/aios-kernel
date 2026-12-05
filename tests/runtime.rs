@@ -9,7 +9,7 @@ use aios_kernel::{
     AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentChange,
     ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError,
     ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopePhase, Service, ServiceId,
-    ServiceKey, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -924,6 +924,85 @@ fn group_plans_validate_members_and_allow_an_explicitly_empty_collection() {
 }
 
 #[test]
+fn runtime_configured_names_produce_the_same_bindings_as_typed_selections() {
+    let mut builder = KernelBuilder::new();
+    for (name, value) in [("short", "s"), ("long", "long")] {
+        builder
+            .register(
+                Manifest::new(name).provides_named::<Store>(name, 1),
+                move |ctx| ctx.publish_named::<Store>(name, Box::new(value.into())),
+            )
+            .unwrap();
+    }
+    builder
+        .register(
+            Manifest::new("view")
+                .requires_named::<Store>("source", 1)
+                .uses_group::<Store>("steps", 1)
+                .provides::<View>(0),
+            |ctx| {
+                let source =
+                    ctx.with_dependency_named::<Store, _>("source", |store, _| store.len())?;
+                let total = ctx
+                    .dependency_group::<Store>("steps")?
+                    .try_fold(source, |total, member| {
+                        member.call(|store, _| total * 10 + store.len())
+                    })?;
+                ctx.publish::<View>(Box::new(total))
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let by_name = {
+        let catalog = kernel.catalog();
+        let interface = String::from("test.store");
+        let source = String::from("source");
+        let steps = String::from("steps");
+        let short = String::from("short");
+        let long = String::from("long");
+        let reference = |name| ServiceReference {
+            interface: &interface,
+            major: 1,
+            name: Some(name),
+        };
+        [
+            ComponentSelection::new("short"),
+            ComponentSelection::new("long"),
+            ComponentSelection::new("view")
+                .bind_dependency_by_name(&catalog, reference(&source), Some(&long))
+                .unwrap()
+                .bind_group_by_name(&catalog, reference(&steps), &[Some(&short), Some(&long)])
+                .unwrap(),
+        ]
+    };
+    let typed = [
+        ComponentSelection::new("short"),
+        ComponentSelection::new("long"),
+        ComponentSelection::new("view")
+            .bind_dependency::<Store>(Some("source"), Some("long"))
+            .bind_group::<Store>("steps", &[Some("short"), Some("long")]),
+    ];
+    assert_eq!(
+        kernel.plan_configured(&by_name).unwrap(),
+        kernel.plan_configured(&typed).unwrap()
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &by_name).unwrap()),
+        Ok(1)
+    );
+    let observed = kernel.registry("scope").unwrap();
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&observed, &typed)
+            .unwrap()
+            .revision,
+        1
+    );
+    let view = kernel.service::<View>("scope").unwrap();
+    assert_eq!(view.call(|value, _| *value), Ok(414));
+}
+
+#[test]
 fn optional_dependency_routes_keep_their_targets_after_provider_loss() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "default", "default");
@@ -942,10 +1021,17 @@ fn optional_dependency_routes_keep_their_targets_after_provider_loss() {
         )
         .unwrap();
     let kernel = builder.build();
+    let reference = ServiceReference {
+        interface: Store::ID.name,
+        major: Store::ID.major,
+        name: None,
+    };
     let mut choices = [
         ComponentSelection::new("default"),
         ComponentSelection::new("optional"),
-        ComponentSelection::new("view").bind_dependency::<Store>(None, Some("history")),
+        ComponentSelection::new("view")
+            .bind_dependency_by_name(&kernel.catalog(), reference, Some("history"))
+            .unwrap(),
     ];
     let mut invalid = choices.clone();
     invalid[2] = invalid[2]

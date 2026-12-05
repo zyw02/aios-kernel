@@ -54,6 +54,23 @@ impl fmt::Display for ServiceKey {
     }
 }
 
+/// A service or dependency name read from product configuration.
+/// Resolution turns it into the canonical Rust contract's `ServiceKey`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceReference<'a> {
+    pub interface: &'a str,
+    pub major: u16,
+    pub name: Option<&'a str>,
+}
+
+impl ServiceReference<'_> {
+    fn matches(self, key: ServiceKey) -> bool {
+        key.service.name == self.interface
+            && key.service.major == self.major
+            && key.name == self.name
+    }
+}
+
 /// A native interface. The marker and API are shared by its providers and consumers.
 pub trait Service: 'static {
     const ID: ServiceId;
@@ -353,6 +370,53 @@ impl Catalog {
 
     pub fn manifests(&self) -> impl ExactSizeIterator<Item = &Manifest> {
         self.manifests.values()
+    }
+
+    pub(crate) fn resolve_import(
+        &self,
+        component: &str,
+        reference: ServiceReference<'_>,
+        group: bool,
+    ) -> Result<ServiceKey, AssemblyError> {
+        let manifest = self
+            .manifest(component)
+            .ok_or_else(|| AssemblyError::UnknownComponent(component.to_owned()))?;
+        let import = manifest
+            .imports
+            .iter()
+            .find(|import| reference.matches(import.key()))
+            .ok_or_else(|| AssemblyError::UnknownImportAddress {
+                component: manifest.id,
+                interface: reference.interface.to_owned(),
+                major: reference.major,
+                name: reference.name.map(str::to_owned),
+            })?;
+        if import.group != group {
+            return Err(AssemblyError::DependencyKindConflict {
+                component: manifest.id,
+                key: import.key(),
+            });
+        }
+        Ok(import.key())
+    }
+
+    pub(crate) fn resolve_export(
+        &self,
+        service: ServiceId,
+        name: Option<&str>,
+    ) -> Result<ServiceKey, AssemblyError> {
+        let Some(name) = name else {
+            return Ok(ServiceKey::unnamed(service));
+        };
+        self.manifests
+            .values()
+            .flat_map(|manifest| &manifest.exports)
+            .map(|export| export.key())
+            .find(|key| key.service == service && key.name == Some(name))
+            .ok_or_else(|| AssemblyError::UnknownExportAddress {
+                service,
+                name: name.to_owned(),
+            })
     }
 
     pub(crate) fn remove_components(&mut self, removed: &BTreeSet<&'static str>) {
@@ -706,6 +770,16 @@ pub enum AssemblyError {
         component: &'static str,
         key: ServiceKey,
     },
+    UnknownImportAddress {
+        component: &'static str,
+        interface: String,
+        major: u16,
+        name: Option<String>,
+    },
+    UnknownExportAddress {
+        service: ServiceId,
+        name: String,
+    },
     DependencyKindConflict {
         component: &'static str,
         key: ServiceKey,
@@ -772,6 +846,24 @@ impl fmt::Display for AssemblyError {
             Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
             Self::UndeclaredDependencyRoute { component, key } => {
                 write!(f, "component {component} has no import for {key}")
+            }
+            Self::UnknownImportAddress {
+                component,
+                interface,
+                major,
+                name,
+            } => {
+                write!(
+                    f,
+                    "component {component} has no import for {interface}@{major}"
+                )?;
+                if let Some(name) = name {
+                    write!(f, "[{name}]")?;
+                }
+                Ok(())
+            }
+            Self::UnknownExportAddress { service, name } => {
+                write!(f, "no component declares export {service}[{name}]")
             }
             Self::DependencyKindConflict { component, key } => {
                 write!(

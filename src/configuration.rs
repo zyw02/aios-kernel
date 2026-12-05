@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::{Service, ServiceKey};
+use crate::{AssemblyError, Catalog, Service, ServiceKey, ServiceReference};
 
 pub(crate) type Configurations = BTreeMap<&'static str, Configuration>;
 pub(crate) type ImportRoutes = BTreeMap<ServiceKey, ImportRoute>;
@@ -72,24 +72,47 @@ impl<'a> ComponentSelection<'a> {
     /// service interface. `None` denotes the unnamed address. A later rule for
     /// the same dependency replaces this one.
     pub fn bind_dependency<S: Service>(
-        mut self,
+        self,
         declared: Option<&'static str>,
         provided: Option<&'static str>,
     ) -> Self {
-        let import = ServiceKey {
+        let declared = ServiceKey {
             service: S::ID,
             name: declared,
         };
-        if declared == provided {
-            self.routes.remove(&import);
+        self.bind_key(
+            declared,
+            ServiceKey {
+                name: provided,
+                ..declared
+            },
+        )
+    }
+
+    /// Resolve a product-configured dependency through catalog declarations.
+    /// The selection retains canonical addresses and can outlive the input text.
+    /// A replacement named target must be declared by a registered component.
+    /// Selecting the dependency's own address restores the manifest binding.
+    pub fn bind_dependency_by_name(
+        self,
+        catalog: &Catalog,
+        dependency: ServiceReference<'_>,
+        target: Option<&str>,
+    ) -> Result<Self, AssemblyError> {
+        let declared = catalog.resolve_import(self.id, dependency, false)?;
+        let provided = if declared.name == target {
+            declared
         } else {
-            self.routes.insert(
-                import,
-                ImportRoute::Single(ServiceKey {
-                    name: provided,
-                    ..import
-                }),
-            );
+            catalog.resolve_export(declared.service, target)?
+        };
+        Ok(self.bind_key(declared, provided))
+    }
+
+    fn bind_key(mut self, declared: ServiceKey, provided: ServiceKey) -> Self {
+        if declared == provided {
+            self.routes.remove(&declared);
+        } else {
+            self.routes.insert(declared, ImportRoute::Single(provided));
         }
         self
     }
@@ -111,6 +134,23 @@ impl<'a> ComponentSelection<'a> {
         self.routes
             .insert(ServiceKey::named(S::ID, group), ImportRoute::Group(targets));
         self
+    }
+
+    /// Resolve an ordered service group from product-configured names. Target
+    /// names refer to exports of the same interface and major version.
+    pub fn bind_group_by_name(
+        mut self,
+        catalog: &Catalog,
+        group: ServiceReference<'_>,
+        members: &[Option<&str>],
+    ) -> Result<Self, AssemblyError> {
+        let key = catalog.resolve_import(self.id, group, true)?;
+        let targets = members
+            .iter()
+            .map(|&name| catalog.resolve_export(key.service, name))
+            .collect::<Result<_, _>>()?;
+        self.routes.insert(key, ImportRoute::Group(targets));
+        Ok(self)
     }
 
     pub fn id(&self) -> &'a str {
