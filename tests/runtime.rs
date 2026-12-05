@@ -2280,6 +2280,122 @@ fn managed_task_service_operations_follow_owner_identity_and_call_admission() {
 }
 
 #[test]
+fn dropping_a_task_service_future_retains_its_view_and_quota_through_destruction() {
+    #[derive(Debug, Eq, PartialEq)]
+    enum Step {
+        Created,
+        Admitted,
+        Dropping(String),
+        Finished,
+    }
+    struct DropNotice<'call> {
+        value: &'call str,
+        progress: mpsc::Sender<Step>,
+        commands: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    impl Drop for DropNotice<'_> {
+        fn drop(&mut self) {
+            self.progress
+                .send(Step::Dropping(self.value.to_owned()))
+                .unwrap();
+            self.commands
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (progress, observed) = mpsc::channel();
+    let (advance, commands) = mpsc::channel();
+    let commands = Arc::new(Mutex::new(commands));
+    let mut builder = KernelBuilder::new();
+    builder.scope_call_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "old", "old data");
+    register_store(&mut builder, "new", "new data");
+    builder
+        .register(Manifest::new("worker").requires::<Store>(1), move |start| {
+            let progress = progress.clone();
+            let commands = commands.clone();
+            start.spawn_on_activation("async operation", move |task| {
+                let drop_progress = progress.clone();
+                let drop_commands = commands.clone();
+                let mut operation = Box::pin(task.with_services_async(move |context| {
+                    Box::pin(async move {
+                        context
+                            .with_dependency_async::<Store, _>(move |store, _| {
+                                Box::pin(async move {
+                                    let _notice = DropNotice {
+                                        value: store.as_str(),
+                                        progress: drop_progress,
+                                        commands: drop_commands,
+                                    };
+                                    pending::<()>().await;
+                                })
+                            })
+                            .await
+                    })
+                }));
+                let mut late = Box::pin(task.with_services_async(|_| {
+                    Box::pin(async {
+                        panic!("a retired task entered a new service operation");
+                    })
+                }));
+                let mut cx = Context::from_waker(Waker::noop());
+                progress.send(Step::Created)?;
+                commands.lock().unwrap().recv_timeout(timeout)?;
+                assert!(operation.as_mut().poll(&mut cx).is_pending());
+                progress.send(Step::Admitted)?;
+                commands.lock().unwrap().recv_timeout(timeout)?;
+                drop(operation);
+                assert!(matches!(
+                    late.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(CallError::Retired))
+                ));
+                progress.send(Step::Finished)?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["old", "worker"]).unwrap())
+        .unwrap();
+    assert_eq!(observed.recv_timeout(timeout).unwrap(), Step::Created);
+    let old = kernel.service::<Store>("scope").unwrap();
+    assert_eq!(old.call(|value, _| value.clone()).unwrap(), "old data");
+    advance.send(()).unwrap();
+    assert_eq!(observed.recv_timeout(timeout).unwrap(), Step::Admitted);
+    assert_eq!(old.call(|_, _| ()), Err(CallError::ScopeCallLimit(1)));
+
+    kernel
+        .commit(kernel.prepare("scope", &["new"]).unwrap())
+        .unwrap();
+    advance.send(()).unwrap();
+    assert_eq!(
+        observed.recv_timeout(timeout).unwrap(),
+        Step::Dropping("old data".into())
+    );
+    let current = kernel.service::<Store>("scope").unwrap();
+    assert_eq!(current.call(|_, _| ()), Err(CallError::ScopeCallLimit(1)));
+    let report = kernel
+        .collect_scope_retired("scope", Duration::ZERO)
+        .unwrap();
+    assert_eq!(report.pending_retirements[0].active_calls, 1);
+    assert_eq!(report.pending_retirements[0].tasks[0].component, "worker");
+
+    advance.send(()).unwrap();
+    assert_eq!(observed.recv_timeout(timeout).unwrap(), Step::Finished);
+    let report = kernel.collect_scope_retired("scope", timeout).unwrap();
+    assert_eq!(report.pending, 0);
+    assert!(report.cleaned[0].task_failures.is_empty());
+    assert_eq!(current.call(|value, _| value.clone()).unwrap(), "new data");
+}
+
+#[test]
 fn kernel_task_budget_spans_scopes_preparation_and_retirement() {
     let timeout = Duration::from_secs(5);
     let (started, ready) = mpsc::channel();

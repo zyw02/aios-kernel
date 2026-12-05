@@ -7,9 +7,11 @@ use std::time::Duration;
 use crate::message::WakeBatch;
 use crate::quota::{Permit, Quota};
 use crate::resource::Resources;
-use crate::runtime::{State, run_component};
+use crate::runtime::{Admission, State, run_component};
 use crate::service::ServiceAccess;
-use crate::{CallContext, CallError, Manifest, Plan, StartResult, TaskFailure, TaskInfo};
+use crate::{
+    CallContext, CallError, Manifest, Plan, ServiceFuture, StartResult, TaskFailure, TaskInfo,
+};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct InstanceId {
@@ -380,14 +382,41 @@ impl TaskContext<'_> {
         &self,
         run: impl for<'call> FnOnce(CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
+        let operation = self.admit()?;
+        Ok(run(self.services(&operation)))
+    }
+
+    /// Await a task's declared service operation on its chosen executor.
+    /// The first poll requests admission. The service view and call permits
+    /// are held until the callback completes or its future finishes dropping.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::{CallContext, TaskContext};
+    /// async fn retain_context(task: &TaskContext<'_>) -> CallContext<'static> {
+    ///     task.with_services_async(|services| Box::pin(async move { services }))
+    ///         .await
+    ///         .unwrap()
+    /// }
+    /// ```
+    pub async fn with_services_async<R>(
+        &self,
+        run: impl for<'call> FnOnce(CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        let operation = self.admit()?;
+        Ok(run(self.services(&operation)).await)
+    }
+
+    fn admit(&self) -> Result<Admission, CallError> {
         let state = self.owner.state.upgrade().ok_or(CallError::Retired)?;
-        let operation = state.lock().expect("kernel state").admit_task(self.owner)?;
-        drop(state);
+        state.lock().expect("kernel state").admit_task(self.owner)
+    }
+
+    fn services<'call>(&'call self, operation: &'call Admission) -> CallContext<'call> {
         let generation = operation.generation();
-        Ok(run(CallContext {
+        CallContext {
             owner: &self.owner.manifest,
             bindings: &generation.bindings,
             access: ServiceAccess::Committed(generation),
-        }))
+        }
     }
 }

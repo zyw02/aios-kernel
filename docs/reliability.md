@@ -55,6 +55,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K40 | 后台任务绕过依赖权限、调用限额，或借用同名替代实例的权限 | 从原任务实例申请当前组合上的调用准入。共用顶层调用额度，仅在本次借用操作中暴露声明依赖。退出后拒绝新操作 | `managed_task_service_operations_follow_owner_identity_and_call_admission` 和 `TaskContext::with_services` 的编译失败用例 |
 | K41 | 低资源产品误用其他产品的容量配置，或首次装配放弃时失去专用额度 | 作用域实例保存自己的固定额度，并与全局准入同时检查。显式作用域只有完成关停和回收才释放名额。同名重开采用新配置和新事件身份 | TLA+ `ScopePolicyFollowsIncarnation`，以及独立额度、首次候选放弃和空作用域事件身份的 Rust 测试 |
 | K42 | 已失去发布资格的候选继续启动组件，或回滚失败在中止时丢失 | 每次启动及准备结束时检查候选的基准修订。失效后停止新增启动，先释放受管任务，再回收组件，报告清理失败并保留失败的独占资源 | TLA+ `StartupUsesCurrent`，以及 `newer_commit_stops_following_startups_and_reports_interrupted_cleanup` |
+| K43 | 后台任务取消异步操作时提前归还调用额度或释放回调仍借用的依赖 | 首次轮询校验任务实例与额度。回调 Future 结束或析构完成后归还调用额度。跨修订持有原视图，过期任务的新操作拒绝进入 | `dropping_a_task_service_future_retains_its_view_and_quota_through_destruction` 和 `TaskContext::with_services_async` 的编译失败用例 |
 
 ## 形式化检查及范围
 
