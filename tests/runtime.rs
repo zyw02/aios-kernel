@@ -1272,6 +1272,119 @@ fn configured_updates_rebuild_only_the_changed_branch_in_one_scope() {
 }
 
 #[test]
+fn repeated_reconfiguration_drains_each_revision_without_rebuilding_independent_services() {
+    const SWITCHES: usize = 256;
+    let timeout = Duration::from_secs(5);
+    let cleaned_views = Arc::new(AtomicUsize::new(0));
+    let mut builder = KernelBuilder::new();
+    builder.preparation_limit(NonZeroUsize::MIN);
+    builder.retirement_limit(NonZeroUsize::MIN);
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            |ctx, sequence: &usize| ctx.publish::<Store>(Box::new(sequence.to_string())),
+        )
+        .unwrap();
+    let cleanups = cleaned_views.clone();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            move |ctx| {
+                let sequence =
+                    ctx.with_dependency::<Store, _>(|value, _| value.parse::<usize>().unwrap())?;
+                let cleanups = cleanups.clone();
+                ctx.defer(move |ctx| {
+                    let stored = ctx
+                        .with_dependency::<Store, _>(|value, _| value.parse::<usize>().unwrap())?;
+                    assert_eq!(stored, sequence);
+                    cleanups.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                });
+                ctx.publish::<View>(Box::new(sequence))
+            },
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+
+    let kernel = builder.build();
+    let publish = |sequence| {
+        let selection = [
+            ComponentSelection::configured("store", sequence),
+            ComponentSelection::new("view"),
+            ComponentSelection::new("health"),
+        ];
+        let prepared = kernel.prepare_configured("scope", &selection).unwrap();
+        kernel.commit(prepared).unwrap()
+    };
+    assert_eq!(publish(0_usize), 1);
+    let health = kernel.service::<Health>("scope").unwrap();
+
+    std::thread::scope(|threads| {
+        let (send_handle, handles) = mpsc::channel::<aios_kernel::ServiceHandle<View>>();
+        let (entered, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (finish, result) = mpsc::channel();
+        threads.spawn(move || {
+            for _ in 0..SWITCHES {
+                let handle = handles.recv_timeout(timeout).unwrap();
+                let values = handle
+                    .call(|view, ctx| {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(timeout).unwrap();
+                        let stored = ctx
+                            .with_dependency::<Store, _>(|value, _| value.parse::<usize>().unwrap())
+                            .unwrap();
+                        (*view, stored)
+                    })
+                    .unwrap();
+                finish.send(values).unwrap();
+            }
+        });
+
+        for previous in 0..SWITCHES {
+            let old = kernel.service::<View>("scope").unwrap();
+            send_handle
+                .send(kernel.service::<View>("scope").unwrap())
+                .unwrap();
+            ready.recv_timeout(timeout).unwrap();
+            let revision = publish(previous + 1);
+
+            assert_eq!(old.call(|value, _| *value), Err(CallError::Retired));
+            let current = kernel.service::<View>("scope").unwrap();
+            assert_eq!(current.call(|value, _| *value), Ok(previous + 1));
+            assert_eq!(health.call(|value, _| *value), Ok(true));
+            let pending = kernel.collect_retired(Duration::ZERO);
+            assert_eq!(pending.pending, 1);
+            assert_eq!(pending.pending_retirements[0].active_calls, 1);
+            assert_eq!(cleaned_views.load(Ordering::Relaxed), previous);
+
+            resume.send(()).unwrap();
+            assert_eq!(result.recv_timeout(timeout).unwrap(), (previous, previous));
+            let report = kernel.collect_retired(Duration::ZERO);
+            assert_eq!(report.pending, 0);
+            assert_eq!(report.cleaned.len(), 1);
+            assert_eq!(report.cleaned[0].revision, revision - 1);
+            assert!(report.cleaned[0].failures.is_empty());
+            assert_eq!(cleaned_views.load(Ordering::Relaxed), previous + 1);
+        }
+    });
+
+    kernel.close_scope("scope");
+    let report = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.closed_scopes[0].scope, "scope");
+    assert!(report.cleaned[0].failures.is_empty());
+    assert_eq!(cleaned_views.load(Ordering::Relaxed), SWITCHES + 1);
+    assert_eq!(health.call(|value, _| *value), Err(CallError::Retired));
+}
+
+#[test]
 fn invalid_configured_selection_still_applies_a_reported_dependency_loss() {
     let mut builder = KernelBuilder::new();
     builder
