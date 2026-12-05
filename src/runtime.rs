@@ -225,6 +225,25 @@ impl Scope {
         self.phase == ScopePhase::Closing && self.preparing == 0 && self.retired.is_empty()
     }
 
+    fn matches_registry(&self, snapshot: &RegistrySnapshot) -> bool {
+        self.phase == ScopePhase::Open
+            && self.revision() == snapshot.revision
+            && snapshot.incarnation.ptr_eq(&Arc::downgrade(&self.identity))
+    }
+
+    fn close(&mut self) -> ScopeClosure {
+        if self.phase == ScopePhase::Open {
+            self.phase = ScopePhase::Closing;
+            if let Some(active) = self.active.take() {
+                self.retired.push(Retirement::new(active, None));
+            }
+        }
+        ScopeClosure::Draining {
+            preparations: self.preparing,
+            retirements: self.retired.len(),
+        }
+    }
+
     fn preparation(
         &self,
         plan: &Plan,
@@ -438,9 +457,36 @@ impl Kernel {
     /// Validate and start a candidate privately. A failed candidate leaves the
     /// active assembly alone. Start callbacks and cleanup run outside state locks.
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
+        self.prepare_selection(scope, selected, None)
+    }
+
+    /// Prepare only when the inspected scope is still current. A subsequent
+    /// concurrent change can still make the prepared assembly stale at commit.
+    pub fn prepare_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+        selected: &[&str],
+    ) -> Result<Prepared, PrepareError> {
+        self.prepare_selection(&snapshot.scope, selected, Some(snapshot))
+    }
+
+    fn prepare_selection(
+        &self,
+        scope: &str,
+        selected: &[&str],
+        snapshot: Option<&RegistrySnapshot>,
+    ) -> Result<Prepared, PrepareError> {
         let plan = self.plan(selected).map_err(PrepareError::Plan)?;
         let preparation = {
             let mut state = self.state.lock().expect("kernel state");
+            if let Some(snapshot) = snapshot
+                && !state
+                    .scopes
+                    .get(scope)
+                    .is_some_and(|scope| scope.matches_registry(snapshot))
+            {
+                return Err(PrepareError::StaleRegistry);
+            }
             self.reserve_preparation(&mut state, scope, &plan)?
         };
         self.prepare_plan(scope, plan, preparation)
@@ -722,18 +768,26 @@ impl Kernel {
         let Some(scope) = state.scopes.get_mut(name) else {
             return ScopeClosure::Closed;
         };
-        if scope.phase == ScopePhase::Open {
-            scope.phase = ScopePhase::Closing;
-            if let Some(active) = scope.active.take() {
-                scope.retired.push(Retirement::new(active, None));
-            }
-        }
-        let report = ScopeClosure::Draining {
-            preparations: scope.preparing,
-            retirements: scope.retired.len(),
-        };
+        let report = scope.close();
         state.events_changed.notify_all();
         report
+    }
+
+    /// Shut down the inspected scope only if its incarnation and revision
+    /// still match the snapshot.
+    pub fn close_scope_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<ScopeClosure, StaleRegistry> {
+        let mut state = self.state.lock().expect("kernel state");
+        let scope = state
+            .scopes
+            .get_mut(&snapshot.scope)
+            .filter(|scope| scope.matches_registry(snapshot))
+            .ok_or(StaleRegistry)?;
+        let report = scope.close();
+        state.events_changed.notify_all();
+        Ok(report)
     }
 
     /// Start from the current committed snapshot and observe later revisions.
@@ -795,15 +849,11 @@ impl Kernel {
         snapshot: &RegistrySnapshot,
     ) -> Result<Option<ServiceHandle<S>>, StaleRegistry> {
         let state = self.state.lock().expect("kernel state");
-        let scope = state.scopes.get(&snapshot.scope).ok_or(StaleRegistry)?;
-        if scope.phase != ScopePhase::Open
-            || scope.revision() != snapshot.revision
-            || !snapshot
-                .incarnation
-                .ptr_eq(&Arc::downgrade(&scope.identity))
-        {
-            return Err(StaleRegistry);
-        }
+        let scope = state
+            .scopes
+            .get(&snapshot.scope)
+            .filter(|scope| scope.matches_registry(snapshot))
+            .ok_or(StaleRegistry)?;
         Ok(scope
             .active
             .as_ref()
@@ -1269,6 +1319,7 @@ pub struct PendingRetirement {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrepareError {
     Plan(AssemblyError),
+    StaleRegistry,
     Unavailable(&'static str),
     ScopeClosing(String),
     ScopeLimit(usize),
@@ -1289,6 +1340,7 @@ impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Plan(error) => error.fmt(f),
+            Self::StaleRegistry => StaleRegistry.fmt(f),
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
             Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::ScopeLimit(limit) => write!(f, "kernel scope limit of {limit} reached"),

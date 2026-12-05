@@ -479,7 +479,7 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
     kernel.commit(candidate).unwrap();
     let before = kernel.registry("main").unwrap();
 
-    let candidate = kernel.prepare("main", &["new"]).unwrap();
+    let candidate = kernel.prepare_at(&before, &["new"]).unwrap();
     let current = kernel.registry("main").unwrap();
     assert_eq!(current.revision(), 1);
     assert_eq!(current.scope(), "main");
@@ -496,6 +496,11 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
         kernel.service_at::<Store>(&before),
         Err(StaleRegistry)
     ));
+    assert!(matches!(
+        kernel.prepare_at(&before, &["old"]),
+        Err(PrepareError::StaleRegistry)
+    ));
+    assert_eq!(kernel.close_scope_at(&before), Err(StaleRegistry));
     assert_eq!(handle.call(|text, _| text.clone()), Err(CallError::Retired));
     assert_eq!(
         kernel
@@ -507,8 +512,8 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
     );
 
     assert!(matches!(
-        kernel.close_scope("main"),
-        ScopeClosure::Draining { .. }
+        kernel.close_scope_at(&current),
+        Ok(ScopeClosure::Draining { .. })
     ));
     let closing = kernel.registry("main").unwrap();
     assert_eq!(closing.phase, ScopePhase::Closing);
@@ -530,6 +535,12 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
         kernel.service_at::<Store>(&before),
         Err(StaleRegistry)
     ));
+    assert!(matches!(
+        kernel.prepare_at(&before, &["new"]),
+        Err(PrepareError::StaleRegistry)
+    ));
+    assert_eq!(kernel.close_scope_at(&before), Err(StaleRegistry));
+    assert_eq!(kernel.status("main").components, ["old"]);
 }
 
 #[test]

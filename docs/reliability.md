@@ -30,6 +30,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K15 | 并行准备耗尽资源，或启动失败后的清理尚未完成便接受更多候选 | 启动前按内核及作用域取得候选名额。提交或私有清理完成后归还 | `capacity_counts_startup_until_candidate_cleanup_finishes` |
 | K16 | 作用域关闭后仍接收新工作，或同名重建时旧权限与历史被沿用 | 先撤销准入，等待候选与退役工作结束。完成消息释放后归还作用域名额 | `closing_a_scope_stops_preparation_at_the_next_start_boundary`、`close_revokes_active_services_even_with_a_full_retirement_backlog`、`reopening_a_scope_starts_new_history_and_rejects_previous_authority` 及跨作用域回收用例 |
 | K17 | 宿主根据旧服务版本选择能力，查询时却获得新版本或同名作用域的服务 | 原子读取当前绑定，并在按快照获取服务时同时校验作用域身份、修订和准入状态 | `registry_lookup_uses_the_inspected_revision_and_scope_incarnation` 及依赖失效、恢复用例 |
+| K18 | 延迟到达的装配或关停指令影响已经变更、或同名重建的作用域 | 按快照执行的准备和关停在状态锁内同时校验作用域身份和修订。装配提交再次校验修订 | `registry_lookup_uses_the_inspected_revision_and_scope_incarnation` |
 
 ## 形式化检查及范围
 
