@@ -4388,6 +4388,119 @@ fn availability_wakes_only_affected_async_startups_even_without_a_revision() {
 }
 
 #[test]
+fn async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "base", "healthy");
+    builder
+        .register(Manifest::new("primary").provides::<View>(0), |ctx| {
+            ctx.publish::<View>(Box::new(1))
+        })
+        .unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let readiness = ready.clone();
+    builder
+        .register_async(
+            Manifest::new("fallback")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            move |ctx| {
+                let readiness = readiness.clone();
+                Box::pin(async move {
+                    poll_fn(|_| {
+                        if readiness.load(Ordering::Relaxed) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let value = ctx.with_dependency::<Store, _>(|value, _| value.len())?;
+                    ctx.publish::<View>(Box::new(value))
+                })
+            },
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("telemetry"), |_| Ok(()))
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    let initial = kernel.prepare("device", &["base", "primary"]).unwrap();
+    assert_eq!(kernel.commit(initial), Ok(1));
+    let original = kernel.registry("device").unwrap();
+    let primary = kernel.service::<View>("device").unwrap();
+    let base = kernel.service::<Store>("device").unwrap();
+    let desired = ["base", "fallback", "telemetry"].map(ComponentSelection::new);
+    let available = ["base", "fallback"];
+    let cancellation = PreparationCancellation::new();
+    let wakes = Arc::new(StartupWake {
+        kernel: Arc::downgrade(&kernel),
+        ..StartupWake::default()
+    });
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut reconciling = Box::pin(kernel.reconcile_configured_async(
+        "device",
+        &desired,
+        &available,
+        Some(&cancellation),
+    ));
+    assert_eq!(primary.call(|value, _| *value), Ok(1));
+    assert!(reconciling.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kernel.status("device").revision, 2);
+    assert_eq!(
+        primary.call(|_, _| ()),
+        Err(CallError::Withdrawn("primary"))
+    );
+    assert_eq!(base.call(|value, _| value.clone()), Ok("healthy".into()));
+    assert!(kernel.service::<View>("device").is_none());
+    assert_eq!(kernel.scope_usage("device").unwrap().preparations, 1);
+
+    assert!(cancellation.cancel());
+    assert_eq!(wakes.count.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        reconciling.as_mut().poll(&mut context),
+        Poll::Ready(Err(ReconcileError::Prepare(PrepareError::Cancelled)))
+    ));
+    assert_eq!(kernel.status("device").revision, 2);
+    assert_eq!(kernel.scope_usage("device").unwrap().preparations, 0);
+    assert!(kernel.service::<View>("device").is_none());
+    let stale = kernel.reconcile_recorded_at_async(&original, &desired, None);
+    assert!(matches!(
+        std::pin::pin!(stale).poll(&mut context),
+        Poll::Ready(Err(ReconcileError::Prepare(PrepareError::StaleRegistry)))
+    ));
+
+    let latest = kernel.registry("device").unwrap();
+    fn require_send<T: Send>(future: T) -> T {
+        future
+    }
+    let recovery = require_send(kernel.reconcile_recorded_at_async(&latest, &desired, None));
+    let mut recovery = std::pin::pin!(recovery);
+    assert!(recovery.as_mut().poll(&mut context).is_pending());
+    ready.store(true, Ordering::Relaxed);
+    let Poll::Ready(Ok(restored)) = recovery.as_mut().poll(&mut context) else {
+        panic!("expected the replacement to publish");
+    };
+    assert_eq!(restored.revision, 3);
+    assert_eq!(
+        restored.suspended,
+        [Suspension {
+            component: "telemetry",
+            reason: SuspensionReason::Unavailable,
+        }]
+    );
+    assert_eq!(base.call(|value, _| value.clone()), Ok("healthy".into()));
+    assert_eq!(
+        kernel
+            .service::<View>("device")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(7)
+    );
+    assert_eq!(kernel.scope_usage("device").unwrap().preparations, 0);
+}
+
+#[test]
 fn cancellation_and_publication_have_a_single_winner() {
     let kernel = KernelBuilder::new().build();
     for _ in 0..32 {

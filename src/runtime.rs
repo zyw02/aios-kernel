@@ -70,6 +70,17 @@ fn unconfigured<'a>(selected: &[&'a str]) -> Vec<ComponentSelection<'a>> {
         .collect()
 }
 
+fn poll_synchronous<T>(operation: impl Future<Output = T>) -> T {
+    let mut operation = std::pin::pin!(operation);
+    match operation
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("synchronous preparation suspended"),
+    }
+}
+
 #[derive(Default)]
 pub struct KernelBuilder {
     components: ComponentBatch,
@@ -1350,10 +1361,57 @@ impl Kernel {
         self.reconcile_selection(configured, ReconcileAvailability::Recorded(snapshot))
     }
 
+    /// Apply the report on the first poll, then prepare and commit its runnable
+    /// selection on the caller's executor. Cancellation and dropping the future
+    /// discard private startup work. Withdrawals from the report remain effective.
+    /// A cancellation control is bound only when a new assembly is needed.
+    pub async fn reconcile_configured_async(
+        &self,
+        scope: &str,
+        configured: &[ComponentSelection<'_>],
+        available: &[&str],
+        cancellation: Option<&PreparationCancellation>,
+    ) -> Result<ReconcileReport, ReconcileError> {
+        self.reconcile_selection_async(
+            configured,
+            ReconcileAvailability::Report { scope, available },
+            cancellation,
+            true,
+        )
+        .await
+    }
+
+    /// Reconcile on the caller's executor using the availability and revision
+    /// rules of [Kernel::reconcile_recorded_at].
+    pub async fn reconcile_recorded_at_async(
+        &self,
+        snapshot: &RegistrySnapshot,
+        configured: &[ComponentSelection<'_>],
+        cancellation: Option<&PreparationCancellation>,
+    ) -> Result<ReconcileReport, ReconcileError> {
+        self.reconcile_selection_async(
+            configured,
+            ReconcileAvailability::Recorded(snapshot),
+            cancellation,
+            true,
+        )
+        .await
+    }
+
     fn reconcile_selection(
         &self,
         configured: &[ComponentSelection<'_>],
         availability: ReconcileAvailability<'_>,
+    ) -> Result<ReconcileReport, ReconcileError> {
+        poll_synchronous(self.reconcile_selection_async(configured, availability, None, false))
+    }
+
+    async fn reconcile_selection_async(
+        &self,
+        configured: &[ComponentSelection<'_>],
+        availability: ReconcileAvailability<'_>,
+        cancellation: Option<&PreparationCancellation>,
+        allow_async: bool,
     ) -> Result<ReconcileReport, ReconcileError> {
         let scope = match &availability {
             ReconcileAvailability::Report { scope, .. } => *scope,
@@ -1421,8 +1479,13 @@ impl Kernel {
         };
         drop(wakes);
         drop(registered);
+        let cancellation = cancellation
+            .map(PreparationCancellation::begin)
+            .transpose()
+            .map_err(ReconcileError::Prepare)?;
         let prepared = self
-            .prepare_plan(scope, target, preparation, None)
+            .prepare_plan_async(scope, target, preparation, cancellation, allow_async)
+            .await
             .map_err(ReconcileError::Prepare)?;
         let revision = self.commit(prepared).map_err(ReconcileError::Commit)?;
         Ok(ReconcileReport {
@@ -1445,20 +1508,13 @@ impl Kernel {
         preparation: Preparation,
         cancellation: Option<PreparationAttempt>,
     ) -> Result<Prepared, PrepareError> {
-        let mut operation = std::pin::pin!(self.prepare_plan_async(
+        poll_synchronous(self.prepare_plan_async(
             scope,
             selection,
             preparation,
             cancellation,
-            false
-        ));
-        match operation
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(result) => result,
-            Poll::Pending => unreachable!("synchronous preparation suspended"),
-        }
+            false,
+        ))
     }
 
     async fn prepare_plan_async(

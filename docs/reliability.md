@@ -64,6 +64,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K49 | 宿主已撤销候选，候选仍启动后续组件、发布服务或隐藏清理错误 | 独立控制对象接纳一次取消请求，唤醒协作启动。发布前与取消竞争同一个决策点，失败后清理候选并返回清理错误 | TLA+ `CancelledCandidateCannotAdvance` 和 Rust 的启动等待、就绪取消与并发提交用例 |
 | K50 | 异步启动挂起后依赖被提前释放，或中断时遗漏已登记的清理及独占资源故障 | 每次轮询先验证启动资格。私有准备保持依赖和名额，Future 析构先于任务与组件清理，捕获的析构错误纳入已有的独占资源保护 | `async_native_startup_uses_private_dependencies_and_typed_configuration` 和 `suspended_async_startup_disposes_its_future_before_private_cleanup` |
 | K51 | 失效的异步候选一直挂起，耗尽装配名额或独占资源 | 使用同一个状态锁核验候选资格、保存当前执行器唤醒句柄，以及撤下失效候选的等待。作用域关闭、修订推进和目标可用性变化在锁外唤醒 | `suspended_async_startup_disposes_its_future_before_private_cleanup` 和 `availability_wakes_only_affected_async_startups_even_without_a_revision` |
+| K52 | 等待异步替代服务就绪或取消时，故障服务仍可接纳调用或重新可见 | 先应用可用性并撤回故障分支，再等待私有启动。撤回生效后不随候选撤销。重试校验快照并按最新可用性重新解析依赖 | `async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement` |
 
 ## 形式化检查及范围
 
