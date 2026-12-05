@@ -141,6 +141,23 @@ fn plan_requires_an_explicit_provider_choice() {
 }
 
 #[test]
+fn plan_rejects_two_components_claiming_one_exclusive_resource() {
+    let catalog = catalog([
+        Manifest::new("driver-a").reserves_exclusively("device.capture"),
+        Manifest::new("driver-b").reserves_exclusively("device.capture"),
+    ]);
+    assert_eq!(
+        catalog.plan(&["driver-b", "driver-a"]).unwrap_err(),
+        AssemblyError::ConflictingExclusiveResource {
+            resource: "device.capture",
+            first: "driver-a",
+            second: "driver-b",
+        }
+    );
+    assert!(catalog.plan(&["driver-b"]).is_ok());
+}
+
+#[test]
 fn plan_reports_a_real_cycle_without_indirect_dependents() {
     let catalog = catalog([
         Manifest::new("a-consumer").requires::<Index>(0),

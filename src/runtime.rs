@@ -7,16 +7,17 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::configuration::{Configuration, ConfigurationType, Configurations};
+use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
     AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, ComponentInstance,
-    ComponentSelection, ComponentState, EventBatch, EventCursor, EventError, Manifest,
-    MessageError, Plan, RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service,
-    ServiceHandle, ServiceId, StaleRegistry, StartContext, StartResult, Suspension,
-    TaskCancellation,
+    ComponentSelection, ComponentState, EventBatch, EventCursor, EventError,
+    ExclusiveResourceFailure, Manifest, MessageError, Plan, RegisteredService, RegistrySnapshot,
+    ScopeChange, ScopePhase, Service, ServiceHandle, ServiceId, StaleRegistry, StartContext,
+    StartResult, Suspension, TaskCancellation,
 };
 
 type Start =
@@ -150,6 +151,7 @@ impl KernelBuilder {
             catalog: self.catalog,
             startup: self.startup,
             identity: Arc::new(()),
+            exclusive: ExclusiveResources::default(),
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
@@ -171,6 +173,7 @@ pub struct Kernel {
     catalog: Catalog,
     startup: BTreeMap<&'static str, Factory>,
     identity: Arc<()>,
+    exclusive: ExclusiveResources,
     event_capacity: usize,
     task_limit: usize,
     retirement_limit: usize,
@@ -535,6 +538,17 @@ impl Kernel {
             .map(|kind| kind.name)
     }
 
+    /// Inspect a failed resource cleanup before repairing the resource.
+    pub fn exclusive_resource_failure(&self, resource: &str) -> Option<ExclusiveResourceFailure> {
+        self.exclusive.failure(resource)
+    }
+
+    /// Allow the resource to be claimed again after confirming external cleanup.
+    /// An old observation cannot clear a different failure or a live reservation.
+    pub fn release_failed_resource(&self, failure: ExclusiveResourceFailure) -> bool {
+        self.exclusive.release_failed(failure)
+    }
+
     /// Validate a configured assembly without executing any component.
     pub fn plan_configured(
         &self,
@@ -758,6 +772,18 @@ impl Kernel {
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
+        preparation.permit.check_open()?;
+        let requests: Vec<_> = plan
+            .startup_order()
+            .iter()
+            .filter_map(|&id| {
+                let manifest = self.catalog.manifest(id).expect("registered component");
+                let resources = &manifest.exclusive_resources;
+                (!resources.is_empty() && !preparation.resources.contains(id))
+                    .then_some((id, resources))
+            })
+            .collect();
+        let mut leases = self.exclusive.reserve(&event_scope, &requests)?;
         for &id in plan.startup_order() {
             if preparation.resources.contains(id) {
                 continue;
@@ -778,6 +804,11 @@ impl Kernel {
             };
             let start = &self.startup[id];
             let configuration = configurations.get(id);
+            let mut lease = leases.remove(id);
+            if let Some(lease) = &mut lease {
+                // Once startup can affect the resource, release requires cleanup.
+                lease.require_cleanup();
+            }
             let result = run_component(|| {
                 (start.start)(
                     &mut StartContext {
@@ -799,7 +830,7 @@ impl Kernel {
             });
             preparation
                 .resources
-                .start(component, events.owner, configuration);
+                .start(component, events.owner, configuration, lease);
             if let Err(reason) = result {
                 return Err(PrepareError::Component {
                     id,
@@ -1486,6 +1517,13 @@ pub enum PrepareError {
         expected: &'static str,
         actual: &'static str,
     },
+    ExclusiveResourceBusy {
+        resource: &'static str,
+        component: &'static str,
+        holder_scope: String,
+        holder_component: &'static str,
+        cleanup_failed: bool,
+    },
     Unavailable(&'static str),
     ScopeClosing(String),
     ScopeLimit(usize),
@@ -1521,6 +1559,22 @@ impl fmt::Display for PrepareError {
                 f,
                 "component {component} requires configuration of type {expected}, received {actual}"
             ),
+            Self::ExclusiveResourceBusy {
+                resource,
+                component,
+                holder_scope,
+                holder_component,
+                cleanup_failed,
+            } => {
+                write!(
+                    f,
+                    "{component} cannot reserve {resource}; held by {holder_component} in {holder_scope}"
+                )?;
+                if *cleanup_failed {
+                    f.write_str(" after a failed cleanup")?;
+                }
+                Ok(())
+            }
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
             Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::ScopeLimit(limit) => write!(f, "kernel scope limit of {limit} reached"),

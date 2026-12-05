@@ -4,6 +4,7 @@
 mod assembly;
 mod configuration;
 mod event;
+mod exclusive;
 mod message;
 mod registry;
 mod resource;
@@ -17,6 +18,7 @@ pub use assembly::{
 };
 pub use configuration::ComponentSelection;
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
+pub use exclusive::ExclusiveResourceFailure;
 pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,
     MessageSubscription, Topic, TopicContract, TopicId,

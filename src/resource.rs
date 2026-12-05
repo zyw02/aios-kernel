@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::configuration::{Configuration, Configurations};
+use crate::exclusive::ExclusiveLease;
 use crate::runtime::run_component;
 use crate::service::{Binding, Bindings, Cleanup, Started};
 use crate::task::{InstanceId, TaskOwner};
@@ -23,6 +24,7 @@ struct Instance {
     cleanup: Mutex<Vec<Cleanup>>,
     task_owner: Arc<TaskOwner>,
     configuration: Option<Arc<()>>,
+    exclusive: Option<ExclusiveLease>,
 }
 
 impl Resources {
@@ -49,6 +51,7 @@ impl Resources {
         started: Started,
         task_owner: Arc<TaskOwner>,
         configuration: Option<&Configuration>,
+        exclusive: Option<ExclusiveLease>,
     ) {
         self.insert(Arc::new(Instance {
             manifest: started.manifest,
@@ -56,6 +59,7 @@ impl Resources {
             cleanup: Mutex::new(started.cleanup),
             task_owner,
             configuration: configuration.map(|configuration| configuration.identity.clone()),
+            exclusive,
         }));
     }
 
@@ -131,6 +135,7 @@ impl Resources {
             let Some(instance) = self.instances.remove(id).and_then(Arc::into_inner) else {
                 continue;
             };
+            let previous_failures = failures.len();
             let cleanup = instance.cleanup.into_inner().expect("component cleanups");
             for cleanup in cleanup.into_iter().rev() {
                 if let Err(reason) = run_component(|| {
@@ -156,6 +161,9 @@ impl Resources {
                         reason,
                     });
                 }
+            }
+            if let Some(lease) = instance.exclusive {
+                lease.complete(failures.len() != previous_failures);
             }
         }
         failures

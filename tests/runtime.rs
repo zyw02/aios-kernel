@@ -1385,6 +1385,176 @@ fn repeated_reconfiguration_drains_each_revision_without_rebuilding_independent_
 }
 
 #[test]
+fn exclusive_reservation_precedes_startup_and_survives_until_retirement_is_clean() {
+    const RESOURCE: &str = "device.capture";
+    let timeout = Duration::from_secs(5);
+    let mut builder = KernelBuilder::new();
+    let (startup_entered, starting) = mpsc::channel();
+    let (startup_resume, allowed) = mpsc::channel();
+    let allowed = Mutex::new(allowed);
+    let (cleanup_entered, cleaning) = mpsc::channel();
+    let (cleanup_resume, can_finish) = mpsc::channel();
+    let can_finish = Arc::new(Mutex::new(can_finish));
+    builder
+        .register(
+            Manifest::new("driver-a")
+                .reserves_exclusively(RESOURCE)
+                .provides::<Store>(1),
+            move |ctx| {
+                startup_entered.send(())?;
+                allowed.lock().unwrap().recv_timeout(timeout)?;
+                let cleanup_entered = cleanup_entered.clone();
+                let can_finish = can_finish.clone();
+                ctx.defer(move |_| {
+                    cleanup_entered.send(())?;
+                    can_finish.lock().unwrap().recv_timeout(timeout)?;
+                    Ok(())
+                });
+                ctx.publish::<Store>(Box::new("driver-a".into()))
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("driver-b").reserves_exclusively(RESOURCE),
+            |_| Ok(()),
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("extra"), |_| Ok(()))
+        .unwrap();
+    let attempted = Arc::new(AtomicUsize::new(0));
+    let probe = attempted.clone();
+    builder
+        .register(Manifest::new("a-probe"), move |_| {
+            probe.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let assert_busy = || {
+        assert!(matches!(
+            kernel.prepare("other", &["a-probe", "driver-b"]),
+            Err(PrepareError::ExclusiveResourceBusy {
+                resource: RESOURCE,
+                component: "driver-b",
+                holder_scope,
+                holder_component: "driver-a",
+                cleanup_failed: false,
+            }) if holder_scope == "scope"
+        ));
+        assert_eq!(attempted.load(Ordering::Relaxed), 0);
+    };
+
+    std::thread::scope(|threads| {
+        let starting_driver = threads.spawn(|| kernel.prepare("scope", &["driver-a"]));
+        starting.recv_timeout(timeout).unwrap();
+        assert_busy();
+        startup_resume.send(()).unwrap();
+        let candidate = starting_driver.join().unwrap().unwrap();
+        assert_busy();
+        assert_eq!(kernel.commit(candidate), Ok(1));
+    });
+    let previous = kernel.service::<Store>("scope").unwrap();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["driver-a", "extra"]).unwrap()),
+        Ok(2)
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(
+        previous.call(|value, _| value.clone()),
+        Ok("driver-a".into())
+    );
+
+    std::thread::scope(|threads| {
+        let (entered, ready) = mpsc::channel();
+        let (resume, waiting) = mpsc::channel();
+        let in_flight = threads.spawn(move || {
+            previous
+                .call(|_, _| {
+                    entered.send(()).unwrap();
+                    waiting.recv_timeout(timeout).unwrap();
+                })
+                .unwrap()
+        });
+        ready.recv_timeout(timeout).unwrap();
+        assert_eq!(kernel.commit(kernel.prepare("scope", &[]).unwrap()), Ok(3));
+        assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 1);
+        assert_busy();
+        resume.send(()).unwrap();
+        in_flight.join().unwrap();
+    });
+
+    std::thread::scope(|threads| {
+        let collection = threads.spawn(|| kernel.collect_retired(Duration::ZERO));
+        cleaning.recv_timeout(timeout).unwrap();
+        assert_busy();
+        cleanup_resume.send(()).unwrap();
+        let report = collection.join().unwrap();
+        assert_eq!(report.pending, 0);
+        assert!(report.cleaned[0].failures.is_empty());
+    });
+    let candidate = kernel.prepare("other", &["a-probe", "driver-b"]).unwrap();
+    drop(candidate);
+    assert_eq!(
+        kernel.commit(kernel.prepare("other", &["driver-b"]).unwrap()),
+        Ok(1)
+    );
+    assert_eq!(attempted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation() {
+    const RESOURCE: &str = "device.capture";
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(
+            Manifest::new("broken").reserves_exclusively(RESOURCE),
+            |ctx| {
+                ctx.defer(|_| Err("device could not be released".into()));
+                Err("startup failed".into())
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("replacement").reserves_exclusively(RESOURCE),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let fail_to_start = || {
+        assert!(matches!(
+            kernel.prepare("scope", &["broken"]),
+            Err(PrepareError::Component { id: "broken", cleanup, .. }) if cleanup.len() == 1
+        ));
+    };
+    let assert_unavailable = || {
+        assert!(matches!(
+            kernel.prepare("other", &["replacement"]),
+            Err(PrepareError::ExclusiveResourceBusy {
+                resource: RESOURCE,
+                cleanup_failed: true,
+                ..
+            })
+        ));
+    };
+
+    fail_to_start();
+    assert_unavailable();
+    let obsolete = kernel.exclusive_resource_failure(RESOURCE).unwrap();
+    assert!(kernel.release_failed_resource(kernel.exclusive_resource_failure(RESOURCE).unwrap()));
+
+    fail_to_start();
+    assert!(!kernel.release_failed_resource(obsolete));
+    assert_unavailable();
+    assert!(kernel.release_failed_resource(kernel.exclusive_resource_failure(RESOURCE).unwrap()));
+    let candidate = kernel.prepare("other", &["replacement"]).unwrap();
+    assert!(kernel.exclusive_resource_failure(RESOURCE).is_none());
+    assert_eq!(kernel.commit(candidate), Ok(1));
+}
+
+#[test]
 fn invalid_configured_selection_still_applies_a_reported_dependency_loss() {
     let mut builder = KernelBuilder::new();
     builder

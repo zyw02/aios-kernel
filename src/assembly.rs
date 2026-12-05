@@ -94,6 +94,7 @@ pub struct Manifest {
     pub emits: Vec<TopicContract>,
     pub observes: Vec<TopicContract>,
     pub observes_lifecycle: bool,
+    pub exclusive_resources: BTreeSet<&'static str>,
 }
 
 impl Manifest {
@@ -105,6 +106,7 @@ impl Manifest {
             emits: Vec::new(),
             observes: Vec::new(),
             observes_lifecycle: false,
+            exclusive_resources: BTreeSet::new(),
         }
     }
 
@@ -130,6 +132,13 @@ impl Manifest {
 
     pub fn observes_lifecycle(mut self) -> Self {
         self.observes_lifecycle = true;
+        self
+    }
+
+    /// Claim sole use of a named resource while this instance owns its effects.
+    /// All native components accessing the same resource must declare the same name.
+    pub fn reserves_exclusively(mut self, resource: &'static str) -> Self {
+        self.exclusive_resources.insert(resource);
         self
     }
 }
@@ -213,7 +222,17 @@ impl Catalog {
         }
 
         let mut bindings = BTreeMap::new();
+        let mut reserved = BTreeMap::new();
         for (&component, manifest) in &manifests {
+            for &resource in &manifest.exclusive_resources {
+                if let Some(first) = reserved.insert(resource, component) {
+                    return Err(AssemblyError::ConflictingExclusiveResource {
+                        resource,
+                        first,
+                        second: component,
+                    });
+                }
+            }
             for Export(contract) in &manifest.exports {
                 let binding = ServiceBinding {
                     service: contract.id,
@@ -448,6 +467,11 @@ pub enum AssemblyError {
         first: &'static str,
         second: &'static str,
     },
+    ConflictingExclusiveResource {
+        resource: &'static str,
+        first: &'static str,
+        second: &'static str,
+    },
     MissingService {
         component: &'static str,
         service: ServiceId,
@@ -484,6 +508,14 @@ impl fmt::Display for AssemblyError {
             } => {
                 write!(f, "{first} and {second} both provide {service}")
             }
+            Self::ConflictingExclusiveResource {
+                resource,
+                first,
+                second,
+            } => write!(
+                f,
+                "{first} and {second} both reserve {resource} exclusively"
+            ),
             Self::MissingService { component, service } => {
                 write!(
                     f,
