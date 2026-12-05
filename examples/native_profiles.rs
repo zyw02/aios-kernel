@@ -104,7 +104,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             .service::<Journal>("local")
             .expect("assembled journal");
         let detailed = [journal, ComponentSelection::new("details")];
-        kernel.commit(kernel.prepare_configured("local", &detailed)?)?;
+        let before = kernel.registry("local").expect("assembled scope");
+        let preview = kernel.preview_configured_at(&before, &detailed)?;
+        use aios_kernel::ComponentChange;
+        assert_eq!(
+            preview.changes(),
+            [
+                ComponentChange::Retain("journal"),
+                ComponentChange::Start("details"),
+                ComponentChange::Remove("summary"),
+            ]
+        );
+        kernel.commit(kernel.prepare_preview(preview)?)?;
         assert_eq!(
             previous_journal.call(|journal, _| journal.entries().len())?,
             2

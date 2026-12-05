@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
 use crate::call_quota::{CallPermit, CallQuota};
-use crate::component_batch::Factory;
+use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::{EventWaits, Messages, WakeBatch};
@@ -357,9 +357,13 @@ impl Scope {
     }
 
     fn matches_registry(&self, snapshot: &RegistrySnapshot) -> bool {
+        self.matches_revision(snapshot.revision, &snapshot.incarnation)
+    }
+
+    fn matches_revision(&self, revision: u64, incarnation: &Weak<()>) -> bool {
         self.phase == ScopePhase::Open
-            && self.revision() == snapshot.revision
-            && snapshot.incarnation.ptr_eq(&Arc::downgrade(&self.identity))
+            && self.revision() == revision
+            && incarnation.ptr_eq(&Arc::downgrade(&self.identity))
     }
 
     fn matches_observed_scope(&self, incarnation: &Weak<()>) -> bool {
@@ -425,6 +429,30 @@ impl Scope {
                         .expect("active resources")
                         .matches_configurations(&selection.configurations)
             })
+    }
+
+    fn changes(&self, selection: &ResolvedSelection) -> Vec<ComponentChange> {
+        let Some(current) = &self.active else {
+            return selection
+                .plan
+                .startup_order()
+                .iter()
+                .copied()
+                .map(ComponentChange::Start)
+                .collect();
+        };
+        let activity = current.gate.state.lock().expect("call gate");
+        let resources = current.resources.lock().expect("assembly resources");
+        resources
+            .as_ref()
+            .expect("active resources")
+            .changes(
+                &selection.plan,
+                &current.plan,
+                &activity.withdrawn,
+                &selection.configurations,
+            )
+            .collect()
     }
 
     fn check_event_access(&self, events: &ComponentEvents) -> Result<(), MessageError> {
@@ -882,6 +910,94 @@ impl Kernel {
         selected: &[ComponentSelection<'_>],
     ) -> Result<Prepared, PrepareError> {
         self.prepare_selection(&snapshot.scope, selected, Some(snapshot))
+    }
+
+    /// Inspect exactly which instances a configured selection would change.
+    /// This validates component declarations and the availability basis without
+    /// starting components or reserving preparation capacity or resources.
+    pub fn preview_configured_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+        selected: &[ComponentSelection<'_>],
+    ) -> Result<AssemblyPreview, PrepareError> {
+        let selection = Self::resolve_selection(&self.registered_components(), selected)?;
+        let (availability, changes) = {
+            let state = self.state.lock().expect("kernel state");
+            let scope = state
+                .scopes
+                .get(&snapshot.scope)
+                .filter(|scope| scope.matches_registry(snapshot))
+                .ok_or(PrepareError::StaleRegistry)?;
+            self.check_registration(&selection)?;
+            if let Some(id) = scope.unavailable(&selection.plan) {
+                return Err(PrepareError::Unavailable(id));
+            }
+            (
+                scope.availability.capture(selection.plan.startup_order()),
+                scope.changes(&selection),
+            )
+        };
+        Ok(AssemblyPreview {
+            scope: snapshot.scope.clone(),
+            base_revision: snapshot.revision,
+            incarnation: snapshot.incarnation.clone(),
+            plan: selection.plan,
+            configurations: selection.configurations,
+            registrations: selection
+                .factories
+                .iter()
+                .map(|(&id, factory)| (id, factory.registration()))
+                .collect(),
+            availability,
+            changes,
+        })
+    }
+
+    /// Prepare the exact selection from a preview if its scope, registrations,
+    /// and observed component availability are still current.
+    pub fn prepare_preview(&self, preview: AssemblyPreview) -> Result<Prepared, PrepareError> {
+        let AssemblyPreview {
+            scope: name,
+            base_revision,
+            incarnation,
+            plan,
+            configurations,
+            registrations,
+            availability,
+            ..
+        } = preview;
+        let registered = self.registered_components();
+        let selection;
+        let preparation = {
+            let mut state = self.state.lock().expect("kernel state");
+            let scope = state
+                .scopes
+                .get(&name)
+                .filter(|scope| scope.matches_revision(base_revision, &incarnation))
+                .ok_or(PrepareError::StaleRegistry)?;
+            if let Some(id) = scope.availability.changed_component(&availability) {
+                return Err(PrepareError::AvailabilityChanged(id));
+            }
+            let factories = registrations
+                .iter()
+                .map(|(&id, registration)| {
+                    let factory = registered
+                        .factories
+                        .get(id)
+                        .filter(|factory| registration.ptr_eq(&factory.registration()))
+                        .ok_or(PrepareError::RegistrationChanged(id))?;
+                    Ok((id, factory.clone()))
+                })
+                .collect::<Result<_, PrepareError>>()?;
+            selection = ResolvedSelection {
+                plan,
+                configurations,
+                catalog: registered.catalog.clone(),
+                factories,
+            };
+            self.reserve_preparation(&mut state, &name, &selection, Some(availability))?
+        };
+        self.prepare_plan(&name, selection, preparation)
     }
 
     fn prepare_selection(
@@ -1592,6 +1708,58 @@ pub struct Prepared {
     generation: Arc<Generation>,
     // Drop the private resources before returning the capacity reservation.
     _permit: PreparationPermit,
+}
+
+/// A configured target and its expected instance changes relative to a scope revision.
+#[must_use = "inspect the changes or use the preview to prepare the selection"]
+pub struct AssemblyPreview {
+    scope: String,
+    base_revision: u64,
+    incarnation: Weak<()>,
+    plan: Plan,
+    configurations: Configurations,
+    registrations: BTreeMap<&'static str, FactoryRegistration>,
+    availability: AvailabilityBasis,
+    changes: Vec<ComponentChange>,
+}
+
+impl AssemblyPreview {
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Target instances in startup order, followed by removals in reverse
+    /// dependency order.
+    pub fn changes(&self) -> &[ComponentChange] {
+        &self.changes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComponentChange {
+    Start(&'static str),
+    Retain(&'static str),
+    Restart {
+        component: &'static str,
+        reason: RestartReason,
+    },
+    Remove(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestartReason {
+    Withdrawn,
+    ConfigurationChanged,
+    DependenciesChanged,
+    DependencyRestarted(&'static str),
 }
 
 struct Preparation {

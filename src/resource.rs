@@ -7,7 +7,9 @@ use crate::exclusive::ExclusiveLease;
 use crate::runtime::run_component;
 use crate::service::{Binding, Bindings, Cleanup, ServiceAccess, Started};
 use crate::task::{InstanceId, TaskOwner};
-use crate::{CallContext, CleanupFailure, Manifest, Plan, ServiceKey};
+use crate::{
+    CallContext, CleanupFailure, ComponentChange, Manifest, Plan, RestartReason, ServiceKey,
+};
 
 pub(crate) type Owners = BTreeMap<&'static str, Arc<TaskOwner>>;
 
@@ -73,24 +75,63 @@ impl Resources {
         previous: &Self,
         plan: &Plan,
         old_plan: &Plan,
-        withdrawn: &BTreeSet<&str>,
+        withdrawn: &BTreeSet<&'static str>,
         configurations: &Configurations,
     ) {
-        for &id in plan.startup_order() {
-            if let Some(instance) = previous.instances.get(id)
-                && !withdrawn.contains(id)
-                && Configuration::matches(instance.configuration.as_ref(), configurations.get(id))
-                && old_plan.dependencies(id) == plan.dependencies(id)
-                && old_plan.routes.get(id) == plan.routes.get(id)
-                && plan
-                    .dependencies(id)
-                    .expect("selected component")
-                    .keys()
-                    .all(|&provider| self.contains(provider))
-            {
-                self.insert(instance.clone());
+        for change in previous.changes(plan, old_plan, withdrawn, configurations) {
+            if let ComponentChange::Retain(id) = change {
+                self.insert(previous.instances[id].clone());
             }
         }
+    }
+
+    pub(crate) fn changes<'a>(
+        &'a self,
+        plan: &'a Plan,
+        old_plan: &'a Plan,
+        withdrawn: &'a BTreeSet<&'static str>,
+        configurations: &'a Configurations,
+    ) -> impl Iterator<Item = ComponentChange> + 'a {
+        let mut retained = BTreeSet::new();
+        let changes = plan.startup_order().iter().map(move |&id| {
+            let Some(instance) = self.instances.get(id) else {
+                return ComponentChange::Start(id);
+            };
+            let reason = if withdrawn.contains(id) {
+                RestartReason::Withdrawn
+            } else if !Configuration::matches(
+                instance.configuration.as_ref(),
+                configurations.get(id),
+            ) {
+                RestartReason::ConfigurationChanged
+            } else if old_plan.dependencies(id) != plan.dependencies(id)
+                || old_plan.routes.get(id) != plan.routes.get(id)
+            {
+                RestartReason::DependenciesChanged
+            } else if let Some(&provider) = plan
+                .dependencies(id)
+                .expect("selected component")
+                .keys()
+                .find(|provider| !retained.contains(*provider))
+            {
+                RestartReason::DependencyRestarted(provider)
+            } else {
+                retained.insert(id);
+                return ComponentChange::Retain(id);
+            };
+            ComponentChange::Restart {
+                component: id,
+                reason,
+            }
+        });
+        let removed = self
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| plan.dependencies(id).is_none())
+            .map(ComponentChange::Remove);
+        changes.chain(removed)
     }
 
     pub(crate) fn matches_configurations(&self, configurations: &Configurations) -> bool {

@@ -47,6 +47,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K32 | 事件在读空和登记等待之间发生而导致漏唤醒，或取消等待后额度未归还 | 检查并登记在同一状态锁内完成。按等待身份撤销登记，按主题和实例权限选择唤醒对象。宿主唤醒回调在状态锁之外执行 | `async_topic_wait_preserves_lag_and_releases_its_registration_on_cancellation`、`async_event_waits_wake_for_commits_withdrawal_and_scope_close` |
 | K33 | 服务组重排后仍按旧顺序接纳新请求，或某成员故障后被直接跳过 | 规划时校验全部成员，将有序地址纳入实例留用判断。每个成员都参加依赖检查和故障撤回，成员借用受本次调用视图约束 | `a_group_reorders_independently_of_its_providers_and_pins_admitted_order`、`group_plans_validate_members_and_allow_an_explicitly_empty_collection`，以及 `dependency_group` 的编译失败用例 |
 | K34 | 关键任务失效后服务继续对外提供能力，或晚到的故障撤回了健康的替代实例 | 按任务所属实例检查现行和排空中的视图，沿必须依赖撤回。受影响的现行装配发布新的修订和故障通知。候选启动检查依赖的撤回状态 | `critical_activation_failure_revokes_reused_services_and_private_dependency_access`、`retired_critical_task_failure_leaves_a_replacement_with_the_same_id_active` |
+| K35 | 宿主批准的装配影响与实际启动不一致，或目标状态变化后仍使用旧预览 | 预览与准备共用同一套留用规则。准备时复核作用域身份和修订、目标组件登记和可用性变化记录 | `previews_match_instance_changes_without_starting_or_reserving_components`、`previews_detect_selected_availability_and_factory_changes_without_a_new_revision` |
 
 ## 形式化检查及范围
 

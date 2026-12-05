@@ -33,9 +33,10 @@ pub use registry::{
     StaleRegistry,
 };
 pub use runtime::{
-    CleanupFailure, ClosedScope, CommitError, Kernel, KernelBuilder, PendingRetirement,
-    PrepareError, Prepared, ReapReport, ReconcileError, ReconcileReport, RetiredAssembly,
-    ScopeClosure, ScopeStatus, TaskFailure, TaskInfo,
+    AssemblyPreview, CleanupFailure, ClosedScope, CommitError, ComponentChange, Kernel,
+    KernelBuilder, PendingRetirement, PrepareError, Prepared, ReapReport, ReconcileError,
+    ReconcileReport, RestartReason, RetiredAssembly, ScopeClosure, ScopeStatus, TaskFailure,
+    TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,

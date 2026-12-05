@@ -1,23 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::configuration::{Configuration, ConfigurationType};
 use crate::{AssemblyError, Catalog, Manifest, StartContext, StartResult};
 
 type Start =
-    Arc<dyn for<'a> Fn(&mut StartContext<'a>, Option<&Configuration>) -> StartResult + Send + Sync>;
+    dyn for<'a> Fn(&mut StartContext<'a>, Option<&Configuration>) -> StartResult + Send + Sync;
+
+pub(crate) type FactoryRegistration = Weak<Start>;
 
 #[derive(Clone)]
 pub(crate) struct Factory {
     pub(crate) configuration: Option<ConfigurationType>,
-    pub(crate) start: Start,
+    pub(crate) start: Arc<Start>,
 }
 
 impl Factory {
     pub(crate) fn same_registration(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.start, &other.start)
+    }
+
+    pub(crate) fn registration(&self) -> FactoryRegistration {
+        Arc::downgrade(&self.start)
     }
 }
 

@@ -6,10 +6,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentSelection,
-    ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange,
-    ScopeClosure, ScopePhase, Service, ServiceId, ServiceKey, StaleRegistry, Suspension,
-    SuspensionReason, UnregisterError,
+    AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentChange,
+    ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError,
+    ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopePhase, Service, ServiceId,
+    ServiceKey, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -2884,6 +2884,140 @@ fn configuration_is_validated_before_any_component_start() {
 }
 
 #[test]
+fn previews_match_instance_changes_without_starting_or_reserving_components() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let mut builder = KernelBuilder::new();
+    builder.scope_preparation_limit(NonZeroUsize::MIN);
+    for id in ["base", "old"] {
+        builder.register(Manifest::new(id), |_| Ok(())).unwrap();
+    }
+    builder
+        .register(Manifest::new("new"), move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let initial = ["base", "old"];
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &initial).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    let occupying = kernel.prepare("scope", &initial).unwrap();
+    let desired = ["new", "base"].map(ComponentSelection::new);
+    let preview = kernel.preview_configured_at(&snapshot, &desired).unwrap();
+    assert_eq!(preview.scope(), "scope");
+    assert_eq!(preview.base_revision(), 1);
+    assert_eq!(preview.plan().startup_order(), &["base", "new"]);
+    assert_eq!(
+        preview.changes(),
+        [
+            ComponentChange::Retain("base"),
+            ComponentChange::Start("new"),
+            ComponentChange::Remove("old"),
+        ]
+    );
+    let obsolete = kernel.preview_configured_at(&snapshot, &desired).unwrap();
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    assert_eq!(kernel.status("scope").components, ["base", "old"]);
+    drop(occupying);
+
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(preview).unwrap()),
+        Ok(2)
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    let after = kernel.registry("scope").unwrap();
+    assert_eq!(
+        after
+            .components
+            .iter()
+            .map(|entry| (entry.component, entry.activation_revision))
+            .collect::<Vec<_>>(),
+        [("base", 1), ("new", 2)]
+    );
+    assert!(matches!(
+        kernel.prepare_preview(obsolete),
+        Err(PrepareError::StaleRegistry)
+    ));
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn previews_detect_selected_availability_and_factory_changes_without_a_new_revision() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let factory_resource = Arc::new(());
+    let old_resource = Arc::downgrade(&factory_resource);
+    let mut builder = KernelBuilder::new();
+    for id in ["base", "unrelated"] {
+        builder.register(Manifest::new(id), |_| Ok(())).unwrap();
+    }
+    builder
+        .register(Manifest::new("plugin"), move |_| {
+            let _resource = &factory_resource;
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["base"]).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    let desired = ["base", "plugin"].map(ComponentSelection::new);
+    let preview = || kernel.preview_configured_at(&snapshot, &desired).unwrap();
+    let observe = |available: &[&str]| {
+        let observation = kernel.begin_availability_observation(&snapshot).unwrap();
+        assert_eq!(
+            kernel
+                .report_availability(observation, available)
+                .unwrap()
+                .revision,
+            1
+        );
+    };
+
+    let prior = preview();
+    observe(&["base"]);
+    observe(&["base", "plugin", "unrelated"]);
+    assert!(matches!(
+        kernel.prepare_preview(prior),
+        Err(PrepareError::AvailabilityChanged("plugin"))
+    ));
+
+    let prior = preview();
+    kernel.unregister_components(&["plugin"]).unwrap();
+    assert!(old_resource.upgrade().is_none());
+    let counted = starts.clone();
+    let mut batch = ComponentBatch::new();
+    batch
+        .register(Manifest::new("plugin"), move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    kernel.register_components(batch).unwrap();
+    assert!(matches!(
+        kernel.prepare_preview(prior),
+        Err(PrepareError::RegistrationChanged("plugin"))
+    ));
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+
+    observe(&["base", "plugin", "unrelated"]);
+    let confirmed = preview();
+    observe(&["base", "plugin"]);
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(confirmed).unwrap()),
+        Ok(2)
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn configured_updates_rebuild_only_the_changed_branch_in_one_scope() {
     struct Settings(&'static str);
 
@@ -2961,12 +3095,24 @@ fn configured_updates_rebuild_only_the_changed_branch_in_one_scope() {
     assert_eq!(old_view.call(|value, _| *value), Ok(4));
 
     let changed = select("terminal");
+    let preview = kernel.preview_configured_at(&first, &changed).unwrap();
     assert_eq!(
-        kernel
-            .reconcile_configured("edge", &changed, &available)
-            .unwrap()
-            .revision,
-        2
+        preview.changes(),
+        [
+            ComponentChange::Retain("health"),
+            ComponentChange::Restart {
+                component: "store",
+                reason: RestartReason::ConfigurationChanged,
+            },
+            ComponentChange::Restart {
+                component: "view",
+                reason: RestartReason::DependencyRestarted("store"),
+            },
+        ]
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_preview(preview).unwrap()),
+        Ok(2)
     );
     assert_eq!(old_view.call(|value, _| *value), Err(CallError::Retired));
     assert_eq!(health.call(|value, _| *value), Ok(true));
