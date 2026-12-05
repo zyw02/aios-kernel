@@ -28,6 +28,12 @@ impl fmt::Display for TopicId {
 pub trait Topic: 'static {
     const ID: TopicId;
     type Payload: Send + Sync + 'static;
+
+    /// Report the payload bytes charged to event history, including owned
+    /// allocations when applicable. The default counts its inline Rust value.
+    fn retained_bytes(payload: &Self::Payload) -> usize {
+        std::mem::size_of_val(payload)
+    }
 }
 
 /// The native contract a component uses to publish or subscribe.
@@ -68,15 +74,17 @@ impl ComponentEvents {
     pub fn publish<T: Topic>(&self, payload: T::Payload) -> Result<u64, MessageError> {
         self.allow::<T>(&self.manifest.emits)?;
         let state = self.state()?;
+        let bytes = T::retained_bytes(&payload).max(std::mem::size_of_val(&payload));
         let payload: Payload = Arc::new(payload);
         let mut wakes = WakeBatch::default();
         let (sequence, displaced) = {
             let mut state = state.lock().expect("kernel state");
             let scope = state.event_scope_mut(self)?;
             let revision = scope.revision();
-            let recorded = scope
-                .messages
-                .append(T::ID, revision, self.manifest.id, &payload)?;
+            let recorded =
+                scope
+                    .messages
+                    .append(T::ID, revision, self.manifest.id, &payload, bytes)?;
             scope.event_waits.wake_topic(T::ID, &mut wakes);
             state.events_changed.notify_all();
             recorded
@@ -185,11 +193,11 @@ impl<T: Topic> MessageSubscription<T> {
     }
 
     /// Wait up to the budget for new messages. Loss of the owning instance
-    /// wakes the reader. An empty batch marks a timeout.
+    /// wakes the reader. A batch without messages or a gap marks a timeout.
     pub fn wait(&mut self, budget: Duration) -> Result<MessageBatch<T>, MessageError> {
         let state = self.events.state()?;
         let activation = self.events.owner.id.revision;
-        let (records, lagged) = {
+        let (records, skipped) = {
             let state = state.lock().expect("kernel state");
             let signal = state.events_changed.clone();
             let (state, _) = signal
@@ -204,7 +212,7 @@ impl<T: Topic> MessageSubscription<T> {
                 .messages
                 .read(T::ID, activation, self.sequence)
         };
-        self.finish(records, lagged)
+        self.finish(records, skipped)
     }
 
     /// Wait on the host's executor. Dropping the future releases the wait
@@ -212,7 +220,7 @@ impl<T: Topic> MessageSubscription<T> {
     pub async fn wait_async(&mut self) -> Result<MessageBatch<T>, MessageError> {
         let activation = self.events.owner.id.revision;
         let sequence = self.sequence;
-        let (records, lagged) = self
+        let (records, skipped) = self
             .events
             .wait_async(Some(T::ID), |scope| {
                 scope
@@ -221,22 +229,27 @@ impl<T: Topic> MessageSubscription<T> {
                     .then(|| scope.messages.read(T::ID, activation, sequence))
             })
             .await?;
-        self.finish(records, lagged)
+        self.finish(records, skipped)
     }
 
     fn finish(
         &mut self,
         records: Vec<Record>,
-        lagged: bool,
+        skipped: Option<u64>,
     ) -> Result<MessageBatch<T>, MessageError> {
         let messages = records
             .into_iter()
             .map(Message::from_record)
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(last) = messages.last() {
-            self.sequence = Some(last.sequence);
-        }
-        Ok(MessageBatch { lagged, messages })
+        self.sequence = messages
+            .last()
+            .map(|last| last.sequence)
+            .or(skipped)
+            .or(self.sequence);
+        Ok(MessageBatch {
+            lagged: skipped.is_some(),
+            messages,
+        })
     }
 }
 
@@ -314,6 +327,11 @@ pub enum MessageError {
     Inactive(&'static str),
     Withdrawn(&'static str),
     AsyncWaitLimit(usize),
+    PayloadLimit {
+        topic: TopicId,
+        bytes: usize,
+        limit: usize,
+    },
     SequenceExhausted(TopicId),
     TypeMismatch(TopicId),
 }
@@ -332,7 +350,19 @@ impl fmt::Display for MessageError {
             Self::AsyncWaitLimit(limit) => {
                 write!(f, "scope async event wait limit of {limit} reached")
             }
-            Self::SequenceExhausted(topic) => write!(f, "sequence exhausted for {topic}"),
+            Self::PayloadLimit {
+                topic,
+                bytes,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "{topic} payload of {bytes} bytes exceeds the scope limit of {limit}"
+                )
+            }
+            Self::SequenceExhausted(topic) => {
+                write!(f, "message sequence exhausted while publishing {topic}")
+            }
             Self::TypeMismatch(topic) => write!(f, "different Rust contract for {topic}"),
         }
     }
@@ -442,10 +472,12 @@ type Payload = Arc<dyn Any + Send + Sync>;
 
 #[derive(Clone)]
 struct Record {
+    order: u64,
     sequence: u64,
     revision: u64,
     publisher: &'static str,
     payload: Payload,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -456,16 +488,38 @@ struct TopicJournal {
     discarded: Option<(u64, u64)>,
 }
 
+impl TopicJournal {
+    fn latest(&self) -> Option<(u64, u64)> {
+        self.records
+            .back()
+            .map(|record| (record.sequence, record.revision))
+            .or(self.discarded)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MessageLimits {
+    pub(crate) per_topic: usize,
+    pub(crate) per_scope: usize,
+    pub(crate) payload_bytes: Option<usize>,
+}
+
 pub(crate) struct Messages {
     topics: BTreeMap<TopicId, TopicJournal>,
-    capacity: usize,
+    history: BTreeMap<u64, TopicId>,
+    last_order: u64,
+    retained_bytes: usize,
+    limits: MessageLimits,
 }
 
 impl Messages {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(limits: MessageLimits) -> Self {
         Self {
             topics: BTreeMap::new(),
-            capacity,
+            history: BTreeMap::new(),
+            last_order: 0,
+            retained_bytes: 0,
+            limits,
         }
     }
 
@@ -475,35 +529,81 @@ impl Messages {
         revision: u64,
         publisher: &'static str,
         payload: &Payload,
-    ) -> Result<(u64, Option<Record>), MessageError> {
-        let journal = self.topics.entry(topic).or_default();
-        let sequence = journal
-            .records
-            .back()
-            .map_or(0, |record| record.sequence)
+        bytes: usize,
+    ) -> Result<(u64, Vec<Record>), MessageError> {
+        if let Some(limit) = self.limits.payload_bytes
+            && bytes > limit
+        {
+            return Err(MessageError::PayloadLimit {
+                topic,
+                bytes,
+                limit,
+            });
+        }
+        let sequence = self
+            .topics
+            .get(&topic)
+            .and_then(TopicJournal::latest)
+            .map_or(0, |(sequence, _)| sequence)
             .checked_add(1)
             .ok_or(MessageError::SequenceExhausted(topic))?;
-        let displaced = (journal.records.len() == self.capacity).then(|| {
-            journal
-                .records
-                .pop_front()
-                .expect("nonempty bounded journal")
-        });
-        if let Some(record) = &displaced {
-            journal.discarded = Some((record.sequence, record.revision));
+        let order = self
+            .last_order
+            .checked_add(1)
+            .ok_or(MessageError::SequenceExhausted(topic))?;
+        let mut displaced = Vec::new();
+        if self
+            .topics
+            .get(&topic)
+            .is_some_and(|journal| journal.records.len() == self.limits.per_topic)
+        {
+            displaced.push(self.evict(topic));
         }
-        journal.records.push_back(Record {
-            sequence,
-            revision,
-            publisher,
-            payload: payload.clone(),
-        });
+        while self.history.len() == self.limits.per_scope
+            || self
+                .limits
+                .payload_bytes
+                .is_some_and(|limit| self.retained_bytes > limit - bytes)
+        {
+            let &oldest = self.history.values().next().expect("retained message");
+            displaced.push(self.evict(oldest));
+        }
+        let bytes = self.limits.payload_bytes.map_or(0, |_| bytes);
+        self.retained_bytes += bytes;
+        self.last_order = order;
+        self.history.insert(order, topic);
+        self.topics
+            .entry(topic)
+            .or_default()
+            .records
+            .push_back(Record {
+                order,
+                sequence,
+                revision,
+                publisher,
+                payload: payload.clone(),
+                bytes,
+            });
         Ok((sequence, displaced))
     }
 
-    fn read(&self, topic: TopicId, activation: u64, sequence: Option<u64>) -> (Vec<Record>, bool) {
+    fn evict(&mut self, topic: TopicId) -> Record {
+        let journal = self.topics.get_mut(&topic).expect("retained topic");
+        let record = journal.records.pop_front().expect("retained message");
+        journal.discarded = Some((record.sequence, record.revision));
+        self.history.remove(&record.order);
+        self.retained_bytes -= record.bytes;
+        record
+    }
+
+    fn read(
+        &self,
+        topic: TopicId,
+        activation: u64,
+        sequence: Option<u64>,
+    ) -> (Vec<Record>, Option<u64>) {
         let Some(journal) = self.topics.get(&topic) else {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         };
         let records = journal
             .records
@@ -513,27 +613,24 @@ impl Messages {
             })
             .cloned()
             .collect();
-        let lagged = journal.discarded.is_some_and(|(discarded, revision)| {
-            revision >= activation && sequence.is_none_or(|seen| discarded > seen)
+        let skipped = journal.discarded.and_then(|(discarded, revision)| {
+            (revision >= activation && sequence.is_none_or(|seen| discarded > seen))
+                .then_some(discarded)
         });
-        (records, lagged)
+        (records, skipped)
     }
 
     fn ready(&self, topic: TopicId, activation: u64, sequence: Option<u64>) -> bool {
         self.topics
             .get(&topic)
-            .and_then(|journal| journal.records.back())
-            .is_some_and(|record| {
-                record.revision >= activation && sequence.is_none_or(|seen| record.sequence > seen)
+            .and_then(TopicJournal::latest)
+            .is_some_and(|(latest, revision)| {
+                revision >= activation && sequence.is_none_or(|seen| latest > seen)
             })
     }
 
     pub(crate) fn detach(&mut self) -> Self {
-        let topics = std::mem::take(&mut self.topics);
-        Self {
-            topics,
-            capacity: self.capacity,
-        }
+        std::mem::replace(self, Self::new(self.limits))
     }
 
     pub(crate) fn purge(self) -> usize {

@@ -281,6 +281,115 @@ fn native_topics_preserve_scope_and_instance_authority_across_commits() {
 }
 
 #[test]
+fn scope_history_reports_a_gap_when_a_topic_is_fully_evicted() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_message_limit(NonZeroUsize::MIN);
+    register_topics(&mut builder);
+    let kernel = builder.build();
+    for scope in ["main", "other"] {
+        kernel
+            .commit(kernel.prepare(scope, &["writer", "reader"]).unwrap())
+            .unwrap();
+    }
+    let writer = events::<Writer>(&kernel, "main");
+    let mut reader = events::<Reader>(&kernel, "main")
+        .subscribe::<Update>()
+        .unwrap();
+    let mut other_reader = events::<Reader>(&kernel, "other")
+        .subscribe::<Update>()
+        .unwrap();
+    events::<Writer>(&kernel, "other")
+        .publish::<Update>(90)
+        .unwrap();
+
+    let wake = Arc::new(EventWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut wait = Box::pin(reader.wait_async());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+
+    assert_eq!(writer.publish::<Update>(10), Ok(1));
+    assert_eq!(writer.publish::<Noise>(()), Ok(1));
+    assert_eq!(wake.count.load(Ordering::Relaxed), 1);
+    let Poll::Ready(Ok(batch)) = wait.as_mut().poll(&mut context) else {
+        panic!("expected a gap even with no messages left");
+    };
+    assert!(batch.lagged);
+    assert!(batch.messages.is_empty());
+    drop(wait);
+    assert!(!reader.poll().unwrap().lagged);
+
+    assert_eq!(writer.publish::<Update>(20), Ok(2));
+    let batch = reader.poll().unwrap();
+    assert!(!batch.lagged);
+    assert_eq!(*batch.messages[0].payload, 20);
+    let other = other_reader.poll().unwrap();
+    assert!(!other.lagged);
+    assert_eq!(*other.messages[0].payload, 90);
+}
+
+#[test]
+fn scope_payload_budget_evicts_oldest_and_rejects_oversized_without_mutation() {
+    struct Chunk;
+    impl Topic for Chunk {
+        const ID: TopicId = TopicId {
+            name: "test.chunk",
+            major: 1,
+        };
+        type Payload = Box<[u8]>;
+
+        fn retained_bytes(payload: &Self::Payload) -> usize {
+            std::mem::size_of_val(payload) + payload.len()
+        }
+    }
+
+    let limit = std::mem::size_of::<Box<[u8]>>() + 8;
+    let mut builder = KernelBuilder::new();
+    builder.scope_message_bytes(NonZeroUsize::new(limit).unwrap());
+    builder
+        .register(
+            Manifest::new("writer")
+                .emits::<Update>()
+                .emits::<Chunk>()
+                .observes::<Update>()
+                .observes::<Chunk>()
+                .provides::<Writer>(0),
+            |ctx| ctx.publish::<Writer>(Box::new(ctx.events())),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("main", &["writer"]).unwrap())
+        .unwrap();
+    let writer = events::<Writer>(&kernel, "main");
+    let mut updates = writer.subscribe::<Update>().unwrap();
+    let mut chunks = writer.subscribe::<Chunk>().unwrap();
+
+    assert_eq!(writer.publish::<Update>(10), Ok(1));
+    assert_eq!(writer.publish::<Chunk>(Box::new([1; 8])), Ok(1));
+    let batch = updates.poll().unwrap();
+    assert!(batch.lagged);
+    assert!(batch.messages.is_empty());
+
+    assert_eq!(
+        writer.publish::<Chunk>(Box::new([2; 9])),
+        Err(MessageError::PayloadLimit {
+            topic: Chunk::ID,
+            bytes: limit + 1,
+            limit
+        })
+    );
+    let batch = chunks.poll().unwrap();
+    assert!(!batch.lagged);
+    assert_eq!(batch.messages.len(), 1);
+    assert_eq!(&**batch.messages[0].payload, &[1; 8]);
+    assert_eq!(writer.publish::<Chunk>(Box::new([3; 8])), Ok(2));
+    assert_eq!(writer.publish::<Update>(20), Ok(2));
+    assert!(chunks.poll().unwrap().lagged);
+    assert_eq!(*updates.poll().unwrap().messages[0].payload, 20);
+}
+
+#[test]
 fn async_topic_wait_preserves_lag_and_releases_its_registration_on_cancellation() {
     let mut builder = KernelBuilder::new();
     builder.message_capacity(NonZeroUsize::MIN);
@@ -528,22 +637,21 @@ fn evicted_message_payloads_are_dropped_outside_the_kernel_lock() {
         };
         type Payload = PublishOnDrop;
     }
-    struct PublishOnDrop(Option<ComponentEvents>);
+    struct PublishOnDrop(ComponentEvents);
     impl Drop for PublishOnDrop {
         fn drop(&mut self) {
-            if let Some(events) = &self.0 {
-                let _ = events.publish::<Update>(77);
-            }
+            let _ = self.0.publish::<Update>(77);
         }
     }
 
     let mut builder = KernelBuilder::new();
-    builder.message_capacity(NonZeroUsize::MIN);
+    builder.scope_message_limit(NonZeroUsize::MIN);
     builder
         .register(
             Manifest::new("writer")
                 .emits::<Owned>()
                 .emits::<Update>()
+                .emits::<Noise>()
                 .provides::<Writer>(0),
             |ctx| ctx.publish::<Writer>(Box::new(ctx.events())),
         )
@@ -568,9 +676,9 @@ fn evicted_message_payloads_are_dropped_outside_the_kernel_lock() {
     let running_kernel = kernel.clone();
     let worker = std::thread::spawn(move || {
         writer
-            .publish::<Owned>(PublishOnDrop(Some(writer.clone())))
+            .publish::<Owned>(PublishOnDrop(writer.clone()))
             .unwrap();
-        writer.publish::<Owned>(PublishOnDrop(None)).unwrap();
+        writer.publish::<Noise>(()).unwrap();
         sent.send(()).unwrap();
         drop(running_kernel);
     });

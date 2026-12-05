@@ -12,7 +12,7 @@ use crate::call_quota::{CallPermit, CallQuota};
 use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
-use crate::message::{EventWaits, Messages, WakeBatch};
+use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
@@ -71,6 +71,8 @@ pub struct KernelBuilder {
     components: ComponentBatch,
     event_capacity: Option<NonZeroUsize>,
     message_capacity: Option<NonZeroUsize>,
+    scope_message_limit: Option<NonZeroUsize>,
+    scope_message_bytes: Option<NonZeroUsize>,
     async_event_wait_limit: Option<NonZeroUsize>,
     kernel_call_limit: Option<NonZeroUsize>,
     scope_call_limit: Option<NonZeroUsize>,
@@ -112,6 +114,19 @@ impl KernelBuilder {
     /// Number of messages retained per topic and scope. Defaults to 32.
     pub fn message_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
         self.message_capacity = Some(capacity);
+        self
+    }
+
+    /// Total messages retained across topics in one scope. Defaults to 256.
+    pub fn scope_message_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.scope_message_limit = Some(limit);
+        self
+    }
+
+    /// Limit the accounted payload size retained across topics in one scope.
+    /// Subscriber-held payloads and journal metadata are outside this budget.
+    pub fn scope_message_bytes(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.scope_message_bytes = Some(limit);
         self
     }
 
@@ -174,7 +189,11 @@ impl KernelBuilder {
             scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
                 event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
-                message_capacity: self.message_capacity.map_or(32, NonZeroUsize::get),
+                message_limits: MessageLimits {
+                    per_topic: self.message_capacity.map_or(32, NonZeroUsize::get),
+                    per_scope: self.scope_message_limit.map_or(256, NonZeroUsize::get),
+                    payload_bytes: self.scope_message_bytes.map(NonZeroUsize::get),
+                },
                 async_event_wait_limit: self.async_event_wait_limit.map_or(64, NonZeroUsize::get),
                 task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
                 call_quota: self.kernel_call_limit.map(CallQuota::new),
@@ -202,7 +221,7 @@ pub struct Kernel {
 pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
     event_capacity: usize,
-    message_capacity: usize,
+    message_limits: MessageLimits,
     async_event_wait_limit: usize,
     task_limit: usize,
     call_quota: Option<Arc<CallQuota>>,
@@ -217,7 +236,7 @@ impl State {
         let scope = match self.scopes.entry(name.to_owned()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(Scope::new(
-                self.message_capacity,
+                self.message_limits,
                 self.scope_call_limit,
                 self.task_limit,
                 self.async_event_wait_limit,
@@ -312,7 +331,7 @@ pub(crate) struct Scope {
 
 impl Scope {
     fn new(
-        message_capacity: usize,
+        message_limits: MessageLimits,
         call_limit: Option<NonZeroUsize>,
         task_limit: usize,
         async_event_wait_limit: usize,
@@ -331,7 +350,7 @@ impl Scope {
             preparing_components: BTreeMap::new(),
             task_pool: Arc::new(TaskPool::new(task_limit)),
             call_quota: call_limit.map(CallQuota::new),
-            messages: Messages::new(message_capacity),
+            messages: Messages::new(message_limits),
             event_waits: EventWaits::new(async_event_wait_limit),
         }
     }
