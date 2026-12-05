@@ -12,7 +12,7 @@ use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
-use crate::quota::{Permit, Quota};
+use crate::quota::{Permit, Quota, ScopeLimits};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
@@ -68,19 +68,11 @@ fn unconfigured<'a>(selected: &[&'a str]) -> Vec<ComponentSelection<'a>> {
 #[derive(Default)]
 pub struct KernelBuilder {
     components: ComponentBatch,
-    event_capacity: Option<NonZeroUsize>,
-    message_capacity: Option<NonZeroUsize>,
-    scope_message_limit: Option<NonZeroUsize>,
-    scope_message_bytes: Option<NonZeroUsize>,
-    async_event_wait_limit: Option<NonZeroUsize>,
+    default_scope_limits: ScopeLimits,
     kernel_call_limit: Option<NonZeroUsize>,
-    scope_call_limit: Option<NonZeroUsize>,
-    task_limit: Option<NonZeroUsize>,
     kernel_task_limit: Option<NonZeroUsize>,
-    retirement_limit: Option<NonZeroUsize>,
     scope_limit: Option<NonZeroUsize>,
     preparation_limit: Option<NonZeroUsize>,
-    scope_preparation_limit: Option<NonZeroUsize>,
 }
 
 impl KernelBuilder {
@@ -107,32 +99,32 @@ impl KernelBuilder {
 
     /// Number of recent commit events retained for each scope. Defaults to 32.
     pub fn event_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
-        self.event_capacity = Some(capacity);
+        self.default_scope_limits.lifecycle_history = capacity;
         self
     }
 
     /// Number of messages retained per topic and scope. Defaults to 32.
     pub fn message_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
-        self.message_capacity = Some(capacity);
+        self.default_scope_limits.messages_per_topic = capacity;
         self
     }
 
     /// Total messages retained across topics in one scope. Defaults to 256.
     pub fn scope_message_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.scope_message_limit = Some(limit);
+        self.default_scope_limits.message_history = limit;
         self
     }
 
     /// Limit the accounted payload size retained across topics in one scope.
     /// Subscriber-held payloads and journal metadata are outside this budget.
     pub fn scope_message_bytes(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.scope_message_bytes = Some(limit);
+        self.default_scope_limits.message_history_bytes = Some(limit);
         self
     }
 
     /// Maximum registered asynchronous event waits per scope. Defaults to 64.
     pub fn async_event_wait_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.async_event_wait_limit = Some(limit);
+        self.default_scope_limits.async_event_waits = limit;
         self
     }
 
@@ -144,13 +136,13 @@ impl KernelBuilder {
 
     /// Limit concurrent top-level service calls in each scope, across revisions.
     pub fn scope_call_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.scope_call_limit = Some(limit);
+        self.default_scope_limits.concurrent_calls = Some(limit);
         self
     }
 
     /// Maximum number of reserved and running tasks per scope. Defaults to 64.
     pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.task_limit = Some(limit);
+        self.default_scope_limits.background_tasks = limit;
         self
     }
 
@@ -162,7 +154,7 @@ impl KernelBuilder {
 
     /// Maximum number of assemblies waiting for cleanup per scope. Defaults to 8.
     pub fn retirement_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.retirement_limit = Some(limit);
+        self.default_scope_limits.retired_assemblies = limit;
         self
     }
 
@@ -180,7 +172,7 @@ impl KernelBuilder {
 
     /// Maximum number of private preparations in one scope. Defaults to 4.
     pub fn scope_preparation_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
-        self.scope_preparation_limit = Some(limit);
+        self.default_scope_limits.preparations = limit;
         self
     }
 
@@ -189,22 +181,12 @@ impl KernelBuilder {
             components: RwLock::new(Arc::new(self.components)),
             identity: Arc::new(()),
             exclusive: ExclusiveResources::default(),
-            retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
             scope_limit: self.scope_limit.map_or(256, NonZeroUsize::get),
             preparation_limit: self.preparation_limit.map_or(32, NonZeroUsize::get),
-            scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
-                event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
-                message_limits: MessageLimits {
-                    per_topic: self.message_capacity.map_or(32, NonZeroUsize::get),
-                    per_scope: self.scope_message_limit.map_or(256, NonZeroUsize::get),
-                    payload_bytes: self.scope_message_bytes.map(NonZeroUsize::get),
-                },
-                async_event_wait_limit: self.async_event_wait_limit.map_or(64, NonZeroUsize::get),
-                task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
+                default_scope_limits: self.default_scope_limits,
                 task_quota: self.kernel_task_limit.map(Quota::new),
                 call_quota: self.kernel_call_limit.map(Quota::new),
-                scope_call_limit: self.scope_call_limit,
                 scopes: BTreeMap::new(),
                 preparing: 0,
                 events_changed: Arc::new(Condvar::new()),
@@ -218,22 +200,16 @@ pub struct Kernel {
     components: RwLock<Arc<ComponentBatch>>,
     identity: Arc<()>,
     exclusive: ExclusiveResources,
-    retirement_limit: usize,
     scope_limit: usize,
     preparation_limit: usize,
-    scope_preparation_limit: usize,
     state: Arc<Mutex<State>>,
 }
 
 pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
-    event_capacity: usize,
-    message_limits: MessageLimits,
-    async_event_wait_limit: usize,
-    task_limit: usize,
+    default_scope_limits: ScopeLimits,
     task_quota: Option<Arc<Quota>>,
     call_quota: Option<Arc<Quota>>,
-    scope_call_limit: Option<NonZeroUsize>,
     preparing: usize,
     pub(crate) events_changed: Arc<Condvar>,
 }
@@ -241,18 +217,16 @@ pub(crate) struct State {
 impl State {
     fn scope_or_insert(&mut self, name: &str, limit: usize) -> Result<&mut Scope, PrepareError> {
         let full = self.scopes.len() == limit;
-        let scope = match self.scopes.entry(name.to_owned()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(Scope::new(
-                self.message_limits,
-                self.scope_call_limit,
-                TaskPool::new(self.task_limit, self.task_quota.clone()),
-                self.async_event_wait_limit,
-            )),
-            std::collections::btree_map::Entry::Vacant(_) => {
-                return Err(PrepareError::ScopeLimit(limit));
-            }
-        };
+        let scope =
+            match self.scopes.entry(name.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(
+                    Scope::new(self.default_scope_limits, self.task_quota.clone(), false),
+                ),
+                std::collections::btree_map::Entry::Vacant(_) => {
+                    return Err(PrepareError::ScopeLimit(limit));
+                }
+            };
         Ok(scope)
     }
 
@@ -324,7 +298,7 @@ impl State {
         wakes: &mut WakeBatch,
     ) {
         if let Some(scope) = self.scopes.get_mut(name)
-            && scope.withdraw_failed_instance(name, owner, failure, self.event_capacity)
+            && scope.withdraw_failed_instance(name, owner, failure)
         {
             scope.event_waits.wake_revision(wakes);
             self.events_changed.notify_all();
@@ -335,6 +309,8 @@ impl State {
 pub(crate) struct Scope {
     identity: Arc<()>,
     phase: ScopePhase,
+    limits: ScopeLimits,
+    explicitly_opened: bool,
     active: Option<Arc<Generation>>,
     retired: Vec<Retirement>,
     events: VecDeque<CommitEvent>,
@@ -352,14 +328,15 @@ pub(crate) struct Scope {
 
 impl Scope {
     fn new(
-        message_limits: MessageLimits,
-        call_limit: Option<NonZeroUsize>,
-        task_pool: TaskPool,
-        async_event_wait_limit: usize,
+        limits: ScopeLimits,
+        kernel_task_quota: Option<Arc<Quota>>,
+        explicitly_opened: bool,
     ) -> Self {
         Self {
             identity: Arc::new(()),
             phase: ScopePhase::Open,
+            limits,
+            explicitly_opened,
             active: None,
             retired: Vec::new(),
             events: VecDeque::new(),
@@ -369,10 +346,17 @@ impl Scope {
             preparing: 0,
             preparations_issued: 0,
             preparing_components: BTreeMap::new(),
-            task_pool: Arc::new(task_pool),
-            call_quota: call_limit.map(Quota::new),
-            messages: Messages::new(message_limits),
-            event_waits: EventWaits::new(async_event_wait_limit),
+            task_pool: Arc::new(TaskPool::new(
+                limits.background_tasks.get(),
+                kernel_task_quota,
+            )),
+            call_quota: limits.concurrent_calls.map(Quota::new),
+            messages: Messages::new(MessageLimits {
+                per_topic: limits.messages_per_topic.get(),
+                per_scope: limits.message_history.get(),
+                payload_bytes: limits.message_history_bytes.map(NonZeroUsize::get),
+            }),
+            event_waits: EventWaits::new(limits.async_event_waits.get()),
         }
     }
 
@@ -385,6 +369,10 @@ impl Scope {
 
     fn ready_to_purge(&self) -> bool {
         self.phase == ScopePhase::Closing && self.preparing == 0 && self.retired.is_empty()
+    }
+
+    fn has_event_identity(&self) -> bool {
+        self.explicitly_opened || self.revision() != 0 || self.phase != ScopePhase::Open
     }
 
     fn holds_component(&self, id: &str) -> bool {
@@ -593,8 +581,8 @@ impl Scope {
         })
     }
 
-    fn record(&mut self, event: CommitEvent, capacity: usize) {
-        if self.events.len() == capacity {
+    fn record(&mut self, event: CommitEvent) {
+        if self.events.len() == self.limits.lifecycle_history.get() {
             self.events.pop_front();
         }
         self.events.push_back(event);
@@ -634,7 +622,6 @@ impl Scope {
         &mut self,
         scope: &str,
         available: BTreeSet<&'static str>,
-        capacity: usize,
         catalog: &Catalog,
     ) -> Option<bool> {
         let withdrawn = if let Some(generation) = &self.active {
@@ -659,15 +646,12 @@ impl Scope {
         }
         let revision = self.revision() + 1;
         let components = self.status().components;
-        self.record(
-            CommitEvent {
-                scope: scope.to_owned(),
-                revision,
-                components,
-                change: ScopeChange::Withdrawal(withdrawn),
-            },
-            capacity,
-        );
+        self.record(CommitEvent {
+            scope: scope.to_owned(),
+            revision,
+            components,
+            change: ScopeChange::Withdrawal(withdrawn),
+        });
         Some(true)
     }
 
@@ -676,7 +660,6 @@ impl Scope {
         name: &str,
         owner: &Arc<TaskOwner>,
         failure: TaskFailure,
-        capacity: usize,
     ) -> bool {
         let withdrawn = self.active.as_ref().map_or_else(Vec::new, |generation| {
             generation.withdraw_failed_instance(owner)
@@ -691,15 +674,12 @@ impl Scope {
             self.close();
             return true;
         };
-        self.record(
-            CommitEvent {
-                scope: name.to_owned(),
-                revision,
-                components: self.status().components,
-                change: ScopeChange::CriticalTaskFailure { failure, withdrawn },
-            },
-            capacity,
-        );
+        self.record(CommitEvent {
+            scope: name.to_owned(),
+            revision,
+            components: self.status().components,
+            change: ScopeChange::CriticalTaskFailure { failure, withdrawn },
+        });
         true
     }
 }
@@ -830,7 +810,6 @@ impl Kernel {
     ) -> Result<ScopeStatus, AvailabilityError> {
         let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
-        let event_capacity = state.event_capacity;
         let scope = state
             .scopes
             .get_mut(&observation.scope)
@@ -842,7 +821,7 @@ impl Kernel {
         let catalog = self.catalog();
         let available = Self::available_components(&catalog, available);
         let changed = scope
-            .observe(&observation.scope, available, event_capacity, &catalog)
+            .observe(&observation.scope, available, &catalog)
             .ok_or(AvailabilityError::RevisionExhausted)?;
         scope.observations_applied = observation.sequence;
         let status = scope.status();
@@ -1077,10 +1056,11 @@ impl Kernel {
             if let Some(id) = scope.unavailable(&selection.plan) {
                 return Err(PrepareError::Unavailable(id));
             }
-            if scope.preparing == self.scope_preparation_limit {
+            let limit = scope.limits.preparations.get();
+            if scope.preparing == limit {
                 return Err(PrepareError::ScopePreparationLimit {
                     scope: name.to_owned(),
-                    limit: self.scope_preparation_limit,
+                    limit,
                 });
             }
         }
@@ -1174,14 +1154,13 @@ impl Kernel {
             let current_scope = match availability {
                 ReconcileAvailability::Report { available, .. } => {
                     let signal = state.events_changed.clone();
-                    let event_capacity = state.event_capacity;
                     let current_scope = state
                         .scope_or_insert(scope, self.scope_limit)
                         .map_err(ReconcileError::Prepare)?;
                     let catalog = self.catalog();
                     let usable = Self::available_components(&catalog, available);
                     let changed = current_scope
-                        .observe(scope, usable, event_capacity, &catalog)
+                        .observe(scope, usable, &catalog)
                         .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
                     current_scope.observations_applied = current_scope.observations_issued;
                     if changed {
@@ -1382,7 +1361,6 @@ impl Kernel {
         }
         let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
-        let event_capacity = state.event_capacity;
         let scope_state = state
             .scopes
             .get_mut(&generation.scope)
@@ -1408,11 +1386,9 @@ impl Kernel {
         }
         if scope_state.active.is_some() {
             let pending = scope_state.retired.len();
-            if pending >= self.retirement_limit {
-                return Err(CommitError::RetirementBacklog {
-                    pending,
-                    limit: self.retirement_limit,
-                });
+            let limit = scope_state.limits.retired_assemblies.get();
+            if pending >= limit {
+                return Err(CommitError::RetirementBacklog { pending, limit });
             }
         }
         let scope = generation.scope.clone();
@@ -1423,15 +1399,12 @@ impl Kernel {
                 .retired
                 .push(Retirement::new(previous, Some(generation)));
         }
-        scope_state.record(
-            CommitEvent {
-                scope,
-                revision,
-                components,
-                change: ScopeChange::Assembly,
-            },
-            event_capacity,
-        );
+        scope_state.record(CommitEvent {
+            scope,
+            revision,
+            components,
+            change: ScopeChange::Assembly,
+        });
         scope_state.event_waits.wake_revision(&mut wakes);
         state.events_changed.notify_all();
         drop(state);
@@ -1457,6 +1430,34 @@ impl Kernel {
             .scopes
             .get(scope)?
             .registry(scope)
+    }
+
+    /// Open an empty scope with a product-specific resource policy. It occupies
+    /// a scope slot until closed and collected, even before the first commit.
+    /// Opening an existing name cannot replace its policy.
+    pub fn open_scope(&self, name: &str, limits: ScopeLimits) -> Result<(), OpenScopeError> {
+        let mut state = self.state.lock().expect("kernel state");
+        if state.scopes.contains_key(name) {
+            return Err(OpenScopeError::NameInUse(name.to_owned()));
+        }
+        if state.scopes.len() == self.scope_limit {
+            return Err(OpenScopeError::ScopeLimit(self.scope_limit));
+        }
+        let scope = Scope::new(limits, state.task_quota.clone(), true);
+        state.scopes.insert(name.to_owned(), scope);
+        Ok(())
+    }
+
+    /// Inspect the limits of a scope, including empty and closing scopes.
+    pub fn scope_limits(&self, name: &str) -> Option<ScopeLimits> {
+        Some(
+            self.state
+                .lock()
+                .expect("kernel state")
+                .scopes
+                .get(name)?
+                .limits,
+        )
     }
 
     /// Revoke the current scope and begin draining its work. Use
@@ -1501,7 +1502,7 @@ impl Kernel {
             owner: Arc::downgrade(&self.identity),
             scope: scope.to_owned(),
             incarnation: current
-                .filter(|scope| scope.revision() != 0 || scope.phase != ScopePhase::Open)
+                .filter(|scope| scope.has_event_identity())
                 .map(|scope| Arc::downgrade(&scope.identity)),
             revision: status.revision,
         };
@@ -1525,8 +1526,7 @@ impl Kernel {
                 Ok(EventBatch::Events(Vec::new()))
             };
         };
-        if cursor.incarnation.is_some() || scope.revision() != 0 || scope.phase != ScopePhase::Open
-        {
+        if cursor.incarnation.is_some() || scope.has_event_identity() {
             let incarnation = Arc::downgrade(&scope.identity);
             let expected = cursor
                 .incarnation
@@ -1879,7 +1879,8 @@ impl Drop for PreparationPermit {
                     scope.preparing_components.remove(id);
                 }
             }
-            if scope.phase == ScopePhase::Open
+            if !scope.explicitly_opened
+                && scope.phase == ScopePhase::Open
                 && scope.preparing == 0
                 && scope.active.is_none()
                 && scope.availability.usable().is_none()
@@ -2193,6 +2194,23 @@ pub struct PendingRetirement {
     pub tasks: Vec<TaskInfo>,
     pub retained_components: Vec<&'static str>,
 }
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum OpenScopeError {
+    NameInUse(String),
+    ScopeLimit(usize),
+}
+
+impl fmt::Display for OpenScopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NameInUse(name) => write!(f, "scope {name} already exists"),
+            Self::ScopeLimit(limit) => write!(f, "the kernel reached its scope limit of {limit}"),
+        }
+    }
+}
+
+impl Error for OpenScopeError {}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrepareError {

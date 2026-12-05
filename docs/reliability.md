@@ -53,6 +53,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K38 | 多个作用域各自符合任务上限却累计超出设备容量，或仅发出取消信号就过早释放额度 | 各作用域共享可配置的内核任务额度。任务票据持有额度，直到候选放弃或任务及其资源持有结束 | TLA+ `TaskActivation`，以及 `kernel_task_budget_spans_scopes_preparation_and_retirement`、`startup_failure_returns_already_reserved_tasks_to_the_scope` |
 | K39 | 一套产品的清理回调长时间未返回，拖延另一套产品释放旧组件或关停 | 按作用域回收时，只处理指定作用域实例的在途工作、组件与事件历史。同步清理回调在状态锁外执行 | `scope_retirement_excludes_other_ready_or_running_cleanups`、`closing_scope_retains_its_slot_without_blocking_another_scope_cleanup` |
 | K40 | 后台任务绕过依赖权限、调用限额，或借用同名替代实例的权限 | 从原任务实例申请当前组合上的调用准入。共用顶层调用额度，仅在本次借用操作中暴露声明依赖。退出后拒绝新操作 | `managed_task_service_operations_follow_owner_identity_and_call_admission` 和 `TaskContext::with_services` 的编译失败用例 |
+| K41 | 低资源产品误用其他产品的容量配置，或首次装配放弃时失去专用额度 | 作用域实例保存自己的固定额度，并与全局准入同时检查。显式作用域只有完成关停和回收才释放名额。同名重开采用新配置和新事件身份 | TLA+ `ScopePolicyFollowsIncarnation`，以及独立额度、首次候选放弃和空作用域事件身份的 Rust 测试 |
 
 ## 形式化检查及范围
 
@@ -66,7 +67,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/MessageRetention.tla` 检查同一作用域内两个主题共享历史额度。模型最多接纳五条消息，作用域保留上限为两条消息和三个计量单位。TLC 检查三种额度同时成立，逐主题对照完整历史，验证序号、淘汰缺口和恢复位置，覆盖主题历史被全部淘汰后的读取。单条过大拒绝、仅设置条数额度和异步唤醒由 Rust 测试验证。
 
-`verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。
+`verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。显式作用域可选择一个或两个并行候选名额。TLC 检查作用域额度在实例存续期间保持固定，并与全局准入一起生效。显式作用域须经关停和清理才释放名额。清理回调与事件游标由 Rust 集成测试覆盖。
 
 `verification/ExclusiveResources.tla` 检查三个实例竞争两个独占资源的过程。其中一个实例必须同时取得两项资源。模型允许启动、退役、在途工作、清理和恢复指令交错，最多产生两次清理故障。TLC 检查实例全程持有所声明的资源、清理失败时资源仍无法分配，以及恢复指令只清除它观察到的故障。
 

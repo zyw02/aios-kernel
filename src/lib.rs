@@ -28,15 +28,16 @@ pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,
     MessageSubscription, Topic, TopicContract, TopicId,
 };
+pub use quota::ScopeLimits;
 pub use registry::{
     ComponentInstance, ComponentState, RegisteredService, RegistrySnapshot, ScopePhase,
     StaleRegistry,
 };
 pub use runtime::{
     AssemblyPreview, CleanupFailure, ClosedScope, CommitError, ComponentChange, Kernel,
-    KernelBuilder, PendingRetirement, PrepareError, Prepared, ReapReport, ReconcileError,
-    ReconcileReport, RestartReason, RetiredAssembly, ScopeClosure, ScopeStatus, TaskFailure,
-    TaskInfo,
+    KernelBuilder, OpenScopeError, PendingRetirement, PrepareError, Prepared, ReapReport,
+    ReconcileError, ReconcileReport, RestartReason, RetiredAssembly, ScopeClosure, ScopeStatus,
+    TaskFailure, TaskInfo,
 };
 pub use service::{
     CallContext, CallError, ComponentError, DependencyMember, ServiceFuture, ServiceHandle,

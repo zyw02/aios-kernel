@@ -8,9 +8,9 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CommitError, ComponentBatch,
     ComponentChange, ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest,
-    PrepareError, ReconcileError, RestartReason, ScopeChange, ScopeClosure, ScopePhase, Service,
-    ServiceId, ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason,
-    UnregisterError,
+    OpenScopeError, PrepareError, ReconcileError, RestartReason, ScopeChange, ScopeClosure,
+    ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference, StaleRegistry,
+    Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -2657,6 +2657,121 @@ fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_fini
     assert_eq!(failure.task.name, "cooperative");
     assert_eq!(failure.reason, "task failure");
     assert_eq!(*log.lock().unwrap(), ["cleaned"]);
+}
+
+#[test]
+fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare() {
+    let mut builder = KernelBuilder::new();
+    builder.scope_limit(NonZeroUsize::new(2).unwrap());
+    builder.preparation_limit(NonZeroUsize::new(3).unwrap());
+    register_store(&mut builder, "store", "ready");
+    let kernel = builder.build();
+    let compact = ScopeLimits {
+        preparations: NonZeroUsize::MIN,
+        concurrent_calls: Some(NonZeroUsize::MIN),
+        background_tasks: NonZeroUsize::MIN,
+        retired_assemblies: NonZeroUsize::MIN,
+        ..ScopeLimits::default()
+    };
+    let full = ScopeLimits {
+        concurrent_calls: NonZeroUsize::new(2),
+        ..ScopeLimits::default()
+    };
+    kernel.open_scope("compact", compact).unwrap();
+    kernel.open_scope("full", full).unwrap();
+    assert_eq!(kernel.scope_limits("full"), Some(full));
+    assert_eq!(
+        kernel.open_scope("compact", full),
+        Err(OpenScopeError::NameInUse("compact".into()))
+    );
+    assert_eq!(
+        kernel.open_scope("third", full),
+        Err(OpenScopeError::ScopeLimit(2))
+    );
+
+    let selected = ["store"];
+    let compact_candidate = kernel.prepare("compact", &selected).unwrap();
+    assert!(matches!(
+        kernel.prepare("compact", &selected),
+        Err(PrepareError::ScopePreparationLimit { scope, limit: 1 }) if scope == "compact"
+    ));
+    let full_candidate = kernel.prepare("full", &selected).unwrap();
+    let other_full_candidate = kernel.prepare("full", &selected).unwrap();
+    assert!(matches!(
+        kernel.prepare("full", &selected),
+        Err(PrepareError::PreparationLimit(3))
+    ));
+    drop(compact_candidate);
+    drop(other_full_candidate);
+    assert_eq!(kernel.scope_limits("compact"), Some(compact));
+    kernel.commit(full_candidate).unwrap();
+    kernel
+        .commit(kernel.prepare("compact", &selected).unwrap())
+        .unwrap();
+
+    let compact_store = kernel.service::<Store>("compact").unwrap();
+    let full_store = kernel.service::<Store>("full").unwrap();
+    assert_eq!(
+        compact_store
+            .call(|_, _| compact_store.call(|_, _| ()))
+            .unwrap(),
+        Err(CallError::ScopeCallLimit(1))
+    );
+    assert_eq!(
+        full_store
+            .call(|_, _| full_store.call(|value, _| value.clone()))
+            .unwrap(),
+        Ok("ready".into())
+    );
+
+    let (finish, done) = mpsc::channel();
+    compact_store
+        .call(|_, context| {
+            context.spawn_task("holds slot", move |_| {
+                done.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        compact_store
+            .call(|_, context| context.spawn_task("extra", |_| Ok(())))
+            .unwrap(),
+        Err(CallError::TaskLimit(1))
+    );
+    full_store
+        .call(|_, context| context.spawn_task("independent", |_| Ok(())))
+        .unwrap()
+        .unwrap();
+    finish.send(()).unwrap();
+
+    let replace = |scope| kernel.commit(kernel.prepare(scope, &selected).unwrap());
+    assert_eq!(replace("compact"), Ok(2));
+    assert_eq!(
+        replace("compact"),
+        Err(CommitError::RetirementBacklog {
+            pending: 1,
+            limit: 1
+        })
+    );
+    assert_eq!(replace("full"), Ok(2));
+    assert_eq!(replace("full"), Ok(3));
+
+    kernel.close_scope("compact");
+    assert_eq!(
+        kernel.open_scope("compact", full),
+        Err(OpenScopeError::NameInUse("compact".into()))
+    );
+    let report = kernel
+        .collect_scope_retired("compact", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(report.closed_scopes.len(), 1);
+    assert_eq!(kernel.scope_limits("compact"), None);
+    kernel.open_scope("compact", full).unwrap();
+    assert_eq!(kernel.scope_limits("compact"), Some(full));
+    assert_eq!(kernel.status("compact").revision, 0);
+    assert_eq!(kernel.status("full").revision, 3);
 }
 
 #[test]

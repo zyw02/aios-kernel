@@ -1,7 +1,8 @@
 --------------------------- MODULE ScopeLifetime ---------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Names, Tickets, MaxIncarnation, ScopeLimit, PreparationLimit, PerScopeLimit
+CONSTANTS Names, Tickets, MaxIncarnation, ScopeLimit, PreparationLimit,
+          DefaultScopeLimit, ScopePreparationLimits
 VARIABLES scopes, preparations
 
 vars == <<scopes, preparations>>
@@ -9,24 +10,34 @@ Epochs == 0..MaxIncarnation
 Phases == {"absent", "open", "closing", "purging"}
 Stages == {"idle", "preparing", "ready"}
 EmptyScope == [phase |-> "absent", epoch |-> 0, active |-> FALSE,
-               busy |-> FALSE, retired |-> FALSE]
+               busy |-> FALSE, retired |-> FALSE,
+               explicit |-> FALSE, limit |-> DefaultScopeLimit]
 Idle == [stage |-> "idle", name |-> CHOOSE name \in Names : TRUE, epoch |-> 0]
 LiveScopes == {name \in Names : scopes[name].phase # "absent"}
 LivePreparations == {ticket \in Tickets : preparations[ticket].stage # "idle"}
 Reservations(name) == {ticket \in LivePreparations : preparations[ticket].name = name}
 
+CanOpen(name) ==
+    /\ scopes[name].phase = "absent"
+    /\ Cardinality(LiveScopes) < ScopeLimit
+    /\ scopes[name].epoch < MaxIncarnation
+
 Init ==
     /\ scopes = [name \in Names |-> EmptyScope]
     /\ preparations = [ticket \in Tickets |-> Idle]
 
+Open(name, limit) ==
+    /\ CanOpen(name)
+    /\ scopes' = [scopes EXCEPT ![name] =
+        [EmptyScope EXCEPT !.phase = "open", !.epoch = scopes[name].epoch + 1,
+                           !.explicit = TRUE, !.limit = limit]]
+    /\ UNCHANGED preparations
+
 Reserve(name, ticket) ==
     /\ preparations[ticket] = Idle
     /\ Cardinality(LivePreparations) < PreparationLimit
-    /\ Cardinality(Reservations(name)) < PerScopeLimit
-    /\ (scopes[name].phase = "open"
-        \/ (scopes[name].phase = "absent"
-            /\ Cardinality(LiveScopes) < ScopeLimit
-            /\ scopes[name].epoch < MaxIncarnation))
+    /\ Cardinality(Reservations(name)) < scopes[name].limit
+    /\ (scopes[name].phase = "open" \/ CanOpen(name))
     /\ scopes' = IF scopes[name].phase = "open" THEN scopes
                  ELSE [scopes EXCEPT ![name].phase = "open", ![name].epoch = @ + 1]
     /\ preparations' = [preparations EXCEPT ![ticket] =
@@ -53,6 +64,7 @@ Commit(ticket) ==
 
 Vacate(name) ==
     /\ scopes[name].phase = "open"
+    /\ ~scopes[name].explicit
     /\ ~scopes[name].active
     /\ Reservations(name) = {}
     /\ scopes' = [scopes EXCEPT ![name].phase = "absent"]
@@ -92,10 +104,11 @@ BeginPurge(name) ==
 
 FinishPurge(name) ==
     /\ scopes[name].phase = "purging"
-    /\ scopes' = [scopes EXCEPT ![name].phase = "absent"]
+    /\ scopes' = [scopes EXCEPT ![name] = [EmptyScope EXCEPT !.epoch = scopes[name].epoch]]
     /\ UNCHANGED preparations
 
 Next ==
+    \/ \E name \in Names, limit \in ScopePreparationLimits : Open(name, limit)
     \/ \E name \in Names, ticket \in Tickets : Reserve(name, ticket)
     \/ \E ticket \in Tickets : Ready(ticket) \/ Discard(ticket) \/ Commit(ticket)
     \/ \E name \in Names :
@@ -107,13 +120,25 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ scopes \in [Names -> [phase : Phases, epoch : Epochs, active : BOOLEAN,
-                             busy : BOOLEAN, retired : BOOLEAN]]
+                             busy : BOOLEAN, retired : BOOLEAN,
+                             explicit : BOOLEAN, limit : ScopePreparationLimits]]
     /\ preparations \in [Tickets -> [stage : Stages, name : Names, epoch : Epochs]]
 
 BudgetsHold ==
     /\ Cardinality(LiveScopes) <= ScopeLimit
     /\ Cardinality(LivePreparations) <= PreparationLimit
-    /\ \A name \in Names : Cardinality(Reservations(name)) <= PerScopeLimit
+    /\ \A name \in Names : Cardinality(Reservations(name)) <= scopes[name].limit
+
+ScopePolicyFollowsIncarnation ==
+    [] [ \A name \in Names :
+        LET before == scopes[name]
+            after == scopes'[name]
+        IN /\ (before.phase # "absent" /\ after.phase # "absent") =>
+                  /\ before.epoch = after.epoch
+                  /\ before.limit = after.limit
+                  /\ before.explicit = after.explicit
+           /\ (before.explicit /\ after.phase = "absent") => before.phase = "purging"
+    ]_vars
 
 ScopeRemainsUntilWorkDrains ==
     /\ \A name \in Names :

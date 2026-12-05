@@ -8,7 +8,7 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, ClosedScope, CommitEvent, ComponentEvents, EventBatch, EventError, Kernel,
     KernelBuilder, Manifest, MessageError, PrepareError, ReconcileError, ScopeChange, ScopeClosure,
-    ScopeStatus, Service, ServiceId, Topic, TopicId,
+    ScopeLimits, ScopeStatus, Service, ServiceId, Topic, TopicId,
 };
 
 struct Update;
@@ -183,6 +183,106 @@ fn a_slow_subscriber_recovers_from_the_latest_committed_snapshot() {
             change: ScopeChange::Assembly,
         },])
     );
+}
+
+#[test]
+fn an_explicit_scope_binds_event_cursors_before_its_first_commit() {
+    let kernel = KernelBuilder::new().build();
+    let (_, mut before_open) = kernel.subscribe("compact");
+    kernel
+        .open_scope("compact", ScopeLimits::default())
+        .unwrap();
+    assert_eq!(
+        kernel.poll_events(&mut before_open),
+        Ok(EventBatch::Events(vec![]))
+    );
+    let (_, mut after_open) = kernel.subscribe("compact");
+    kernel.close_scope("compact");
+    assert_eq!(
+        kernel
+            .collect_scope_retired("compact", Duration::ZERO)
+            .unwrap()
+            .closed_scopes
+            .len(),
+        1
+    );
+    kernel
+        .open_scope("compact", ScopeLimits::default())
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("compact", &[]).unwrap())
+        .unwrap();
+    for cursor in [&mut before_open, &mut after_open] {
+        assert_eq!(kernel.poll_events(cursor), Err(EventError::ScopeClosed));
+    }
+}
+
+#[test]
+fn explicit_scope_profiles_bound_events_and_waits_independently() {
+    let mut builder = KernelBuilder::new();
+    register_topics(&mut builder);
+    let kernel = builder.build();
+    kernel
+        .open_scope(
+            "compact",
+            ScopeLimits {
+                lifecycle_history: NonZeroUsize::MIN,
+                message_history_bytes: NonZeroUsize::new(7),
+                async_event_waits: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    kernel.open_scope("full", ScopeLimits::default()).unwrap();
+
+    let (_, mut compact_cursor) = kernel.subscribe("compact");
+    let (_, mut full_cursor) = kernel.subscribe("full");
+    for scope in ["compact", "full"] {
+        for _ in 0..2 {
+            kernel
+                .commit(kernel.prepare(scope, &["writer", "reader"]).unwrap())
+                .unwrap();
+        }
+    }
+    assert!(matches!(
+        kernel.poll_events(&mut compact_cursor).unwrap(),
+        EventBatch::Resync(_)
+    ));
+    assert!(
+        matches!(kernel.poll_events(&mut full_cursor).unwrap(), EventBatch::Events(events) if events.len() == 2)
+    );
+
+    let compact_reader = events::<Reader>(&kernel, "compact");
+    let full_reader = events::<Reader>(&kernel, "full");
+    let mut first = compact_reader.subscribe::<Update>().unwrap();
+    let mut second = compact_reader.subscribe::<Update>().unwrap();
+    let mut independent = full_reader.subscribe::<Update>().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut first_wait = Box::pin(first.wait_async());
+    let mut second_wait = Box::pin(second.wait_async());
+    let mut independent_wait = Box::pin(independent.wait_async());
+    assert!(first_wait.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        second_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Err(MessageError::AsyncWaitLimit(1)))
+    ));
+    assert!(independent_wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        events::<Writer>(&kernel, "compact").publish::<Update>(1),
+        Err(MessageError::PayloadLimit {
+            topic: Update::ID,
+            bytes: 8,
+            limit: 7
+        })
+    );
+    assert_eq!(
+        events::<Writer>(&kernel, "full").publish::<Update>(1),
+        Ok(1)
+    );
+    assert!(
+        matches!(independent_wait.as_mut().poll(&mut cx), Poll::Ready(Ok(batch)) if batch.messages.len() == 1)
+    );
+    assert!(first_wait.as_mut().poll(&mut cx).is_pending());
 }
 
 #[test]

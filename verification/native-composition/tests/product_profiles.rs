@@ -1,9 +1,11 @@
+use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use aios_kernel::{
     CallError, ComponentBatch, ComponentSelection, EventBatch, KernelBuilder, Manifest,
-    PrepareError, Service, ServiceHandle, ServiceKey, ServiceReference, UnregisterError,
+    PrepareError, ScopeLimits, Service, ServiceHandle, ServiceKey, ServiceReference,
+    UnregisterError,
 };
 use composition_contracts::{ReadText, Report, TextSource};
 use composition_expanded_source as expanded_source;
@@ -35,6 +37,18 @@ fn independent_packages_recompose_one_product_while_another_keeps_serving() {
         )
         .unwrap();
     let kernel = builder.build();
+    kernel
+        .open_scope(
+            "compact",
+            ScopeLimits {
+                preparations: NonZeroUsize::MIN,
+                background_tasks: NonZeroUsize::MIN,
+                retired_assemblies: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    kernel.open_scope("full", ScopeLimits::default()).unwrap();
 
     let mut components = ComponentBatch::new();
     formatter::register(&mut components).unwrap();
