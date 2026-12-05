@@ -38,7 +38,9 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/InstanceReuse.tla` 检查常规切换中实例的留用和回收。模型含一个服务位置、两个候选、三个修订以及各一个调用和任务。TLC 检查持有中的实例不会提前回收、任务的取消跟随实例退出、句柄只接纳对当前实例的调用。Rust 集成测试另外覆盖多个组件和传递依赖的组合。
 
-`verification/Notifications.tla` 检查单个作用域内的消息准入与恢复。模型含一个主题、三个可见修订和最多四条消息，队列容量为一。TLC 比较订阅者读到的消息与完整历史，检查保留消息的顺序、缺口标记和失效实例的准入。跨主题、跨作用域及阻塞等待由 Rust 集成测试验证。GitHub Actions 使用 `verification/check.sh` 执行四个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/Notifications.tla` 检查单个作用域内的消息准入与恢复。模型含一个主题、三个可见修订和最多四条消息，队列容量为一。TLC 比较订阅者读到的消息与完整历史，检查保留消息的顺序、缺口标记和失效实例的准入。跨主题、跨作用域及阻塞等待由 Rust 集成测试验证。
+
+`verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。GitHub Actions 使用 `verification/check.sh` 执行五个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 
