@@ -1,0 +1,314 @@
+use std::any::TypeId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+
+/// The stable name and major version of a service interface.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ServiceId {
+    pub name: &'static str,
+    pub major: u16,
+}
+
+impl fmt::Display for ServiceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.name, self.major)
+    }
+}
+
+/// A native interface. The marker and API are shared by its providers and consumers.
+pub trait Service: 'static {
+    const ID: ServiceId;
+    type Api: ?Sized + Send + Sync + 'static;
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Contract {
+    id: ServiceId,
+    marker: TypeId,
+    minor: u16,
+}
+
+impl Contract {
+    fn of<S: Service>(minor: u16) -> Self {
+        Self {
+            id: S::ID,
+            marker: TypeId::of::<S>(),
+            minor,
+        }
+    }
+}
+
+/// A component's promise to provide a service of at least this minor version.
+#[derive(Clone, Copy, Debug)]
+pub struct Export(Contract);
+
+impl Export {
+    pub fn of<S: Service>(minor: u16) -> Self {
+        Self(Contract::of::<S>(minor))
+    }
+}
+
+/// A component's requirement for a service and its minimum compatible minor version.
+#[derive(Clone, Copy, Debug)]
+pub struct Import(Contract);
+
+impl Import {
+    pub fn of<S: Service>(minimum_minor: u16) -> Self {
+        Self(Contract::of::<S>(minimum_minor))
+    }
+}
+
+/// The declarative contract of a component, inspectable before running it.
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    pub id: &'static str,
+    pub exports: Vec<Export>,
+    pub imports: Vec<Import>,
+}
+
+impl Manifest {
+    pub fn new(id: &'static str) -> Self {
+        Self {
+            id,
+            exports: Vec::new(),
+            imports: Vec::new(),
+        }
+    }
+
+    pub fn provides<S: Service>(mut self, minor: u16) -> Self {
+        self.exports.push(Export::of::<S>(minor));
+        self
+    }
+
+    pub fn requires<S: Service>(mut self, minimum_minor: u16) -> Self {
+        self.imports.push(Import::of::<S>(minimum_minor));
+        self
+    }
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    manifests: BTreeMap<&'static str, Manifest>,
+}
+
+impl Catalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, manifest: Manifest) -> Result<(), AssemblyError> {
+        use std::collections::btree_map::Entry;
+        match self.manifests.entry(manifest.id) {
+            Entry::Vacant(entry) => {
+                entry.insert(manifest);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(AssemblyError::DuplicateComponent(manifest.id)),
+        }
+    }
+
+    pub(crate) fn manifest(&self, id: &str) -> Option<&Manifest> {
+        self.manifests.get(id)
+    }
+
+    /// Resolve one scope's selected components without executing component code.
+    pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
+        let mut manifests = BTreeMap::new();
+        for name in selected {
+            let manifest = self
+                .manifest(name)
+                .ok_or_else(|| AssemblyError::UnknownComponent((*name).to_owned()))?;
+            if manifests.insert(manifest.id, manifest).is_some() {
+                return Err(AssemblyError::DuplicateSelection(manifest.id));
+            }
+        }
+
+        let mut providers = BTreeMap::new();
+        for (&component, manifest) in &manifests {
+            for Export(contract) in &manifest.exports {
+                if let Some((other, _)) = providers.insert(contract.id, (component, contract)) {
+                    return Err(AssemblyError::ConflictingProviders {
+                        service: contract.id,
+                        first: other,
+                        second: component,
+                    });
+                }
+            }
+        }
+
+        let mut dependencies = BTreeMap::new();
+        for (&component, manifest) in &manifests {
+            let mut upstream = BTreeSet::new();
+            for Import(required) in &manifest.imports {
+                let &(provider, offered) =
+                    providers
+                        .get(&required.id)
+                        .ok_or(AssemblyError::MissingService {
+                            component,
+                            service: required.id,
+                        })?;
+                if offered.marker != required.marker {
+                    return Err(AssemblyError::InterfaceMismatch {
+                        component,
+                        provider,
+                        service: required.id,
+                    });
+                }
+                if offered.minor < required.minor {
+                    return Err(AssemblyError::VersionMismatch {
+                        component,
+                        provider,
+                        service: required.id,
+                        required_minor: required.minor,
+                        offered_minor: offered.minor,
+                    });
+                }
+                upstream.insert(provider);
+            }
+            dependencies.insert(component, upstream);
+        }
+
+        let ordered = order(&dependencies)?;
+        Ok(Plan { ordered })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Plan {
+    ordered: Vec<&'static str>,
+}
+
+impl Plan {
+    pub fn startup_order(&self) -> &[&'static str] {
+        &self.ordered
+    }
+}
+
+fn order(
+    dependencies: &BTreeMap<&'static str, BTreeSet<&'static str>>,
+) -> Result<Vec<&'static str>, AssemblyError> {
+    let mut consumers = BTreeMap::<_, Vec<_>>::new();
+    let mut remaining = BTreeMap::new();
+    let mut ready = BTreeSet::new();
+    for (&component, providers) in dependencies {
+        remaining.insert(component, providers.len());
+        if providers.is_empty() {
+            ready.insert(component);
+        }
+        for &provider in providers {
+            consumers.entry(provider).or_default().push(component);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(dependencies.len());
+    while let Some(component) = ready.pop_first() {
+        ordered.push(component);
+        for &consumer in consumers.get(component).into_iter().flatten() {
+            let count = remaining.get_mut(consumer).expect("known consumer");
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(consumer);
+            }
+        }
+    }
+    if let Some((&blocked, _)) = remaining.iter().find(|(_, count)| **count > 0) {
+        // Each remaining component has an unresolved dependency. Following one
+        // per step reaches a cycle, even when `blocked` is outside that cycle.
+        let mut positions = BTreeMap::new();
+        let mut path = Vec::new();
+        let mut component = blocked;
+        loop {
+            if let Some(&start) = positions.get(component) {
+                let mut cycle = path.split_off(start);
+                cycle.push(component);
+                return Err(AssemblyError::DependencyCycle(cycle));
+            }
+            positions.insert(component, path.len());
+            path.push(component);
+            component = dependencies[component]
+                .iter()
+                .copied()
+                .find(|provider| remaining[provider] > 0)
+                .expect("blocked component has an unresolved dependency");
+        }
+    }
+    Ok(ordered)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum AssemblyError {
+    DuplicateComponent(&'static str),
+    UnknownComponent(String),
+    DuplicateSelection(&'static str),
+    ConflictingProviders {
+        service: ServiceId,
+        first: &'static str,
+        second: &'static str,
+    },
+    MissingService {
+        component: &'static str,
+        service: ServiceId,
+    },
+    InterfaceMismatch {
+        component: &'static str,
+        provider: &'static str,
+        service: ServiceId,
+    },
+    VersionMismatch {
+        component: &'static str,
+        provider: &'static str,
+        service: ServiceId,
+        required_minor: u16,
+        offered_minor: u16,
+    },
+    DependencyCycle(Vec<&'static str>),
+}
+
+impl fmt::Display for AssemblyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateComponent(id) => write!(f, "component {id} is already registered"),
+            Self::UnknownComponent(id) => write!(f, "component {id} is not registered"),
+            Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
+            Self::ConflictingProviders {
+                service,
+                first,
+                second,
+            } => {
+                write!(f, "{first} and {second} both provide {service}")
+            }
+            Self::MissingService { component, service } => {
+                write!(
+                    f,
+                    "component {component} requires {service}, with no selected provider"
+                )
+            }
+            Self::InterfaceMismatch {
+                component,
+                provider,
+                service,
+            } => {
+                write!(
+                    f,
+                    "{component} and {provider} use different Rust contracts for {service}"
+                )
+            }
+            Self::VersionMismatch {
+                component,
+                provider,
+                service,
+                required_minor,
+                offered_minor,
+            } => {
+                write!(
+                    f,
+                    "{component} needs {service}.{required_minor}, but {provider} provides {service}.{offered_minor}"
+                )
+            }
+            Self::DependencyCycle(cycle) => write!(f, "dependency cycle {}", cycle.join(" -> ")),
+        }
+    }
+}
+
+impl Error for AssemblyError {}
