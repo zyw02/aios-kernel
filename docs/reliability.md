@@ -39,6 +39,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K24 | 同接口的命名服务被错误绑定，或组件借接口相同调用未声明的名称 | 用接口与名称一起校验发布、版本、准入和实例。保留同一接口的公共 Rust 契约 | `named_service_requirements_resolve_each_provider_and_version_separately`、`named_services_share_an_interface_and_switch_independent_bindings`、`a_factory_must_publish_the_exact_named_address_it_declared` |
 | K25 | 异步挂起和取消过程中提前清理依赖，或调用恢复后进入已撤回的依赖 | 从首次成功准入到回调 Future 完成析构持续持有调用视图。每次进入依赖重新检查可用性 | `async_calls_keep_their_original_named_dependency_during_reconfiguration`、`dropping_an_async_call_unpins_the_retiring_instance_after_dropping_its_future`、`async_calls_cannot_enter_a_dependency_after_its_fault_is_reported`，以及异步借用逃逸的编译失败测试 |
 | K26 | 大量挂起调用持续占用资源，或被拒绝的调用遗留额度 | 作用域与内核可限制在途顶层调用数。额度覆盖现行和退役修订，通过调用生命周期释放 | `scope_call_limit_counts_async_calls_through_retirement`、`kernel_call_limit_rolls_back_rejected_and_unwound_admissions` |
+| K27 | 批次校验失败留下部分声明，或准备中的组件读到不一致的清单和工厂 | 先在私有快照校验整个批次，再发布完整注册表。候选准备始终使用同一份注册快照 | `a_live_catalog_update_preserves_preparing_assemblies_and_registers_new_dependencies`、`failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog` |
 
 ## 形式化检查及范围
 

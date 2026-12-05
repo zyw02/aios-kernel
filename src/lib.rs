@@ -4,6 +4,7 @@
 mod assembly;
 mod availability;
 mod call_quota;
+mod component_batch;
 mod configuration;
 mod event;
 mod exclusive;
@@ -19,6 +20,7 @@ pub use assembly::{
     ServiceConsumer, ServiceId, ServiceKey, Suspension, SuspensionReason,
 };
 pub use availability::{AvailabilityError, AvailabilityObservation};
+pub use component_batch::ComponentBatch;
 pub use configuration::ComponentSelection;
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
 pub use exclusive::ExclusiveResourceFailure;

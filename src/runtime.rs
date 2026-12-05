@@ -3,12 +3,12 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
 use crate::call_quota::{CallPermit, CallQuota};
-use crate::configuration::{Configuration, ConfigurationType, Configurations};
+use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
 use crate::resource::{Owners, Resources};
@@ -16,23 +16,16 @@ use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
-    ComponentEvents, ComponentInstance, ComponentSelection, ComponentState, EventBatch,
-    EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
+    ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
+    EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
     RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
     ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
 };
 
-type Start =
-    Box<dyn for<'a> Fn(&mut StartContext<'a>, Option<&Configuration>) -> StartResult + Send + Sync>;
-
-struct Factory {
-    configuration: Option<ConfigurationType>,
-    start: Start,
-}
-
 struct ResolvedSelection {
     plan: Plan,
     configurations: Configurations,
+    components: Arc<ComponentBatch>,
 }
 
 impl ResolvedSelection {
@@ -45,6 +38,7 @@ impl ResolvedSelection {
             Self {
                 plan,
                 configurations: self.configurations,
+                components: self.components,
             },
             suspended,
         )
@@ -54,7 +48,7 @@ impl ResolvedSelection {
 enum ReconcileAvailability<'a> {
     Report {
         scope: &'a str,
-        usable: BTreeSet<&'static str>,
+        available: &'a [&'a str],
     },
     Recorded(&'a RegistrySnapshot),
 }
@@ -69,8 +63,7 @@ fn unconfigured<'a>(selected: &[&'a str]) -> Vec<ComponentSelection<'a>> {
 
 #[derive(Default)]
 pub struct KernelBuilder {
-    catalog: Catalog,
-    startup: BTreeMap<&'static str, Factory>,
+    components: ComponentBatch,
     event_capacity: Option<NonZeroUsize>,
     message_capacity: Option<NonZeroUsize>,
     kernel_call_limit: Option<NonZeroUsize>,
@@ -92,13 +85,7 @@ impl KernelBuilder {
         manifest: Manifest,
         start: impl for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync + 'static,
     ) -> Result<(), AssemblyError> {
-        self.register_factory(
-            manifest,
-            Factory {
-                configuration: None,
-                start: Box::new(move |ctx, _| start(ctx)),
-            },
-        )
+        self.components.register(manifest, start)
     }
 
     /// Register a native component whose factory requires typed configuration.
@@ -107,29 +94,7 @@ impl KernelBuilder {
         manifest: Manifest,
         start: impl for<'a> Fn(&mut StartContext<'a>, &C) -> StartResult + Send + Sync + 'static,
     ) -> Result<(), AssemblyError> {
-        self.register_factory(
-            manifest,
-            Factory {
-                configuration: Some(ConfigurationType::of::<C>()),
-                start: Box::new(move |ctx, configuration| {
-                    let value = configuration
-                        .and_then(Configuration::get::<C>)
-                        .expect("validated configuration");
-                    start(ctx, value)
-                }),
-            },
-        )
-    }
-
-    fn register_factory(
-        &mut self,
-        manifest: Manifest,
-        factory: Factory,
-    ) -> Result<(), AssemblyError> {
-        let id = manifest.id;
-        self.catalog.register(manifest)?;
-        self.startup.insert(id, factory);
-        Ok(())
+        self.components.register_configured(manifest, start)
     }
 
     /// Number of recent commit events retained for each scope. Defaults to 32.
@@ -188,8 +153,7 @@ impl KernelBuilder {
 
     pub fn build(self) -> Kernel {
         Kernel {
-            catalog: self.catalog,
-            startup: self.startup,
+            components: RwLock::new(Arc::new(self.components)),
             identity: Arc::new(()),
             exclusive: ExclusiveResources::default(),
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
@@ -212,8 +176,7 @@ impl KernelBuilder {
 
 /// A native component runtime with an independent committed assembly per scope.
 pub struct Kernel {
-    catalog: Catalog,
-    startup: BTreeMap<&'static str, Factory>,
+    components: RwLock<Arc<ComponentBatch>>,
     identity: Arc<()>,
     exclusive: ExclusiveResources,
     event_capacity: usize,
@@ -577,18 +540,42 @@ impl Scope {
 }
 
 impl Kernel {
-    /// The registered contracts available for planning native assemblies.
-    pub fn catalog(&self) -> &Catalog {
-        &self.catalog
+    /// Read a stable snapshot of the component declarations currently registered.
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.components
+            .read()
+            .expect("component registry")
+            .catalog
+            .clone()
+    }
+
+    /// Publish all declarations and factories in one update. Previously
+    /// registered component IDs and contracts retain their original meaning.
+    pub fn register_components(&self, added: ComponentBatch) -> Result<(), AssemblyError> {
+        if added.factories.is_empty() {
+            return Ok(());
+        }
+        let mut components = self.components.write().expect("component registry");
+        let merged = components.merged(&added)?;
+        *components = Arc::new(merged);
+        Ok(())
+    }
+
+    fn registered_components(&self) -> Arc<ComponentBatch> {
+        // Retain metadata for preparation without holding the registry lock across callbacks.
+        self.components.read().expect("component registry").clone()
     }
 
     pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
-        self.catalog.plan(selected)
+        self.catalog().plan(selected)
     }
 
     /// The required Rust configuration type, reported as a diagnostic name.
     pub fn configuration_type(&self, component: &str) -> Option<&'static str> {
-        self.startup
+        self.components
+            .read()
+            .expect("component registry")
+            .factories
             .get(component)?
             .configuration
             .map(|kind| kind.name)
@@ -637,7 +624,6 @@ impl Kernel {
         observation: AvailabilityObservation,
         available: &[&str],
     ) -> Result<ScopeStatus, AvailabilityError> {
-        let available = self.available_components(available);
         let mut state = self.state.lock().expect("kernel state");
         let scope = state
             .scopes
@@ -647,13 +633,10 @@ impl Kernel {
         if observation.sequence <= scope.observations_applied {
             return Err(AvailabilityError::StaleObservation);
         }
+        let catalog = self.catalog();
+        let available = Self::available_components(&catalog, available);
         let changed = scope
-            .observe(
-                &observation.scope,
-                available,
-                self.event_capacity,
-                &self.catalog,
-            )
+            .observe(&observation.scope, available, self.event_capacity, &catalog)
             .ok_or(AvailabilityError::RevisionExhausted)?;
         scope.observations_applied = observation.sequence;
         let status = scope.status();
@@ -675,12 +658,16 @@ impl Kernel {
         &self,
         selected: &[ComponentSelection<'_>],
     ) -> Result<ResolvedSelection, PrepareError> {
+        let components = self.registered_components();
         let names: Vec<_> = selected.iter().map(ComponentSelection::id).collect();
-        let plan = self.plan(&names).map_err(PrepareError::Plan)?;
+        let plan = components
+            .catalog
+            .plan(&names)
+            .map_err(PrepareError::Plan)?;
         let mut configurations = Configurations::new();
         for choice in selected {
-            let (&id, factory) = self
-                .startup
+            let (&id, factory) = components
+                .factories
                 .get_key_value(choice.id)
                 .expect("planned component");
             match (factory.configuration, choice.configuration.as_ref()) {
@@ -702,6 +689,7 @@ impl Kernel {
         Ok(ResolvedSelection {
             plan,
             configurations,
+            components,
         })
     }
 
@@ -819,10 +807,7 @@ impl Kernel {
     ) -> Result<ReconcileReport, ReconcileError> {
         self.reconcile_selection(
             configured,
-            ReconcileAvailability::Report {
-                scope,
-                usable: self.available_components(available),
-            },
+            ReconcileAvailability::Report { scope, available },
         )
     }
 
@@ -859,13 +844,15 @@ impl Kernel {
                 result => result,
             };
             let current_scope = match availability {
-                ReconcileAvailability::Report { usable, .. } => {
+                ReconcileAvailability::Report { available, .. } => {
                     let signal = state.events_changed.clone();
                     let current_scope = state
                         .scope_or_insert(scope, self.scope_limit)
                         .map_err(ReconcileError::Prepare)?;
+                    let catalog = self.catalog();
+                    let usable = Self::available_components(&catalog, available);
                     let changed = current_scope
-                        .observe(scope, usable, self.event_capacity, &self.catalog)
+                        .observe(scope, usable, self.event_capacity, &catalog)
                         .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
                     current_scope.observations_applied = current_scope.observations_issued;
                     if changed {
@@ -908,10 +895,10 @@ impl Kernel {
         })
     }
 
-    fn available_components(&self, available: &[&str]) -> BTreeSet<&'static str> {
+    fn available_components(catalog: &Catalog, available: &[&str]) -> BTreeSet<&'static str> {
         available
             .iter()
-            .filter_map(|id| self.catalog.manifest(id).map(|manifest| manifest.id))
+            .filter_map(|id| catalog.manifest(id).map(|manifest| manifest.id))
             .collect()
     }
 
@@ -924,6 +911,7 @@ impl Kernel {
         let ResolvedSelection {
             plan,
             configurations,
+            components,
         } = selection;
         let revision = preparation
             .base_revision
@@ -935,7 +923,10 @@ impl Kernel {
             .startup_order()
             .iter()
             .filter_map(|&id| {
-                let manifest = self.catalog.manifest(id).expect("registered component");
+                let manifest = components
+                    .catalog
+                    .manifest(id)
+                    .expect("registered component");
                 let resources = &manifest.exclusive_resources;
                 (!resources.is_empty() && !preparation.resources.contains(id))
                     .then_some((id, resources))
@@ -948,7 +939,8 @@ impl Kernel {
             }
             preparation.check_current()?;
             let manifest = Arc::new(
-                self.catalog
+                components
+                    .catalog
                     .manifest(id)
                     .expect("registered component")
                     .clone(),
@@ -960,7 +952,7 @@ impl Kernel {
                 owner: Arc::new(TaskOwner::new(id, revision)),
                 manifest: manifest.clone(),
             };
-            let start = &self.startup[id];
+            let start = &components.factories[id];
             let configuration = configurations.get(id);
             let mut lease = leases.remove(id);
             if let Some(lease) = &mut lease {

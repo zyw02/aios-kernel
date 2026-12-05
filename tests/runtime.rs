@@ -6,9 +6,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AvailabilityError, CallError, CommitError, ComponentSelection, ComponentState, EventBatch,
-    KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange, ScopeClosure, ScopePhase,
-    Service, ServiceId, StaleRegistry, Suspension, SuspensionReason,
+    AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentSelection,
+    ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange,
+    ScopeClosure, ScopePhase, Service, ServiceId, StaleRegistry, Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -76,6 +76,167 @@ fn private_candidate_is_visible_only_after_commit_and_in_its_scope() {
     };
     assert_eq!(read("scope-a"), "a");
     assert_eq!(read("scope-b"), "b");
+}
+
+#[test]
+fn a_live_catalog_update_preserves_preparing_assemblies_and_registers_new_dependencies() {
+    let timeout = Duration::from_secs(5);
+    let (entered, waiting) = mpsc::channel();
+    let (resume, finishing) = mpsc::channel();
+    let finishing = Mutex::new(finishing);
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "base", "base");
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), move |ctx| {
+            entered.send(())?;
+            finishing.lock().unwrap().recv_timeout(timeout)?;
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let initial = kernel
+        .reconcile("scope", &["base"], &["base", "health"])
+        .unwrap();
+    assert_eq!(initial.revision, 1);
+    let running = kernel.service::<Store>("scope").unwrap();
+    let original_catalog = kernel.catalog();
+    assert!(original_catalog.manifest("history").is_none());
+
+    let mut added = ComponentBatch::new();
+    added
+        .register(
+            Manifest::new("history").provides_named::<Store>("history", 1),
+            |ctx| ctx.publish_named::<Store>("history", Box::new("saved".into())),
+        )
+        .unwrap();
+    added
+        .register_configured(
+            Manifest::new("reader")
+                .requires_named::<Store>("history", 1)
+                .provides::<View>(0),
+            |ctx, offset: &usize| {
+                let saved =
+                    ctx.with_dependency_named::<Store, _>("history", |value, _| value.len())?;
+                ctx.publish::<View>(Box::new(saved + offset))
+            },
+        )
+        .unwrap();
+
+    std::thread::scope(|threads| {
+        let preparing = threads.spawn(|| kernel.prepare("scope", &["base", "health"]));
+        waiting.recv_timeout(timeout).unwrap();
+        kernel.register_components(added).unwrap();
+        assert!(original_catalog.manifest("history").is_none());
+        assert!(original_catalog.manifest("reader").is_none());
+        let current_catalog = kernel.catalog();
+        assert!(current_catalog.manifest("history").is_some());
+        assert!(current_catalog.manifest("reader").is_some());
+        assert!(kernel.service::<Health>("scope").is_none());
+        assert_eq!(kernel.status("scope").revision, 1);
+        resume.send(()).unwrap();
+        let candidate = preparing.join().unwrap().unwrap();
+        assert_eq!(kernel.commit(candidate), Ok(2));
+    });
+
+    assert_eq!(kernel.configuration_type("reader"), Some("usize"));
+    let inspection = kernel.registry("scope").unwrap();
+    let desired = [
+        ComponentSelection::new("base"),
+        ComponentSelection::new("health"),
+        ComponentSelection::new("history"),
+        ComponentSelection::configured("reader", 10_usize),
+    ];
+    let suspended = kernel.reconcile_recorded_at(&inspection, &desired).unwrap();
+    assert_eq!(suspended.revision, 2);
+    assert_eq!(
+        suspended.suspended,
+        [
+            Suspension {
+                component: "history",
+                reason: SuspensionReason::Unavailable
+            },
+            Suspension {
+                component: "reader",
+                reason: SuspensionReason::Unavailable
+            },
+        ]
+    );
+
+    let observation = kernel.begin_availability_observation(&inspection).unwrap();
+    kernel
+        .report_availability(observation, &["base", "health", "reader"])
+        .unwrap();
+    let waiting_for_history = kernel.reconcile_recorded_at(&inspection, &desired).unwrap();
+    assert_eq!(waiting_for_history.revision, 2);
+    assert_eq!(
+        waiting_for_history.suspended[1].reason,
+        SuspensionReason::WaitingFor("history")
+    );
+
+    let observation = kernel.begin_availability_observation(&inspection).unwrap();
+    kernel
+        .report_availability(observation, &["base", "health", "history", "reader"])
+        .unwrap();
+    let composed = kernel.reconcile_recorded_at(&inspection, &desired).unwrap();
+    assert_eq!(composed.revision, 3);
+    assert!(composed.suspended.is_empty());
+    assert_eq!(running.call(|value, _| value.clone()), Ok("base".into()));
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(15)
+    );
+}
+
+#[test]
+fn failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog() {
+    struct DifferentStore;
+    impl Service for DifferentStore {
+        const ID: ServiceId = Store::ID;
+        type Api = bool;
+    }
+
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "base", "base");
+    let kernel = builder.build();
+    let before = kernel.catalog();
+    let mut rejected = ComponentBatch::new();
+    rejected
+        .register(Manifest::new("a-optional"), |_| Ok(()))
+        .unwrap();
+    rejected
+        .register(
+            Manifest::new("z-incompatible").provides_named::<DifferentStore>("extra", 0),
+            |ctx| ctx.publish_named::<DifferentStore>("extra", Box::new(true)),
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.register_components(rejected),
+        Err(AssemblyError::ServiceContractMismatch {
+            service: Store::ID,
+            registered_by: "base",
+            component: "z-incompatible",
+        })
+    );
+    assert!(Arc::ptr_eq(&before, &kernel.catalog()));
+    assert_eq!(
+        kernel.plan(&["a-optional"]).unwrap_err(),
+        AssemblyError::UnknownComponent("a-optional".into())
+    );
+    let mut corrected = ComponentBatch::new();
+    corrected
+        .register(Manifest::new("a-optional"), |_| Ok(()))
+        .unwrap();
+    corrected
+        .register(
+            Manifest::new("z-incompatible").provides_named::<Store>("extra", 0),
+            |ctx| ctx.publish_named::<Store>("extra", Box::new("compatible".into())),
+        )
+        .unwrap();
+    kernel.register_components(corrected).unwrap();
+    assert!(kernel.plan(&["a-optional", "z-incompatible"]).is_ok());
 }
 
 #[test]

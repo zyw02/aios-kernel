@@ -206,7 +206,7 @@ impl Manifest {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Catalog {
     manifests: BTreeMap<&'static str, Manifest>,
     services: BTreeMap<ServiceId, (TypeId, &'static str)>,
