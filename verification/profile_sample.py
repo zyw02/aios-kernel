@@ -65,7 +65,7 @@ def task_scheduling(file):
         for mode in modes:
             samples[mode].append(sample([executable, mode, str(count)]))
 
-    print(f"### {count} managed tasks waiting for cancellation")
+    print(f"\n### {count} managed tasks waiting for cancellation\n")
     print("| Mode | Process threads | Ready median (ms) | RSS median (KiB) | PSS median (KiB) |")
     print("| --- | ---: | ---: | ---: | ---: |")
     for mode, expected in modes.items():
