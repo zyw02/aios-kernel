@@ -8,11 +8,11 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
-use crate::call_quota::{CallPermit, CallQuota};
 use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
+use crate::quota::{Permit, Quota};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
@@ -77,6 +77,7 @@ pub struct KernelBuilder {
     kernel_call_limit: Option<NonZeroUsize>,
     scope_call_limit: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
+    kernel_task_limit: Option<NonZeroUsize>,
     retirement_limit: Option<NonZeroUsize>,
     scope_limit: Option<NonZeroUsize>,
     preparation_limit: Option<NonZeroUsize>,
@@ -154,6 +155,12 @@ impl KernelBuilder {
         self
     }
 
+    /// Limit reserved and running background tasks across all scopes.
+    pub fn kernel_task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.kernel_task_limit = Some(limit);
+        self
+    }
+
     /// Maximum number of assemblies waiting for cleanup per scope. Defaults to 8.
     pub fn retirement_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.retirement_limit = Some(limit);
@@ -196,7 +203,8 @@ impl KernelBuilder {
                 },
                 async_event_wait_limit: self.async_event_wait_limit.map_or(64, NonZeroUsize::get),
                 task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
-                call_quota: self.kernel_call_limit.map(CallQuota::new),
+                task_quota: self.kernel_task_limit.map(Quota::new),
+                call_quota: self.kernel_call_limit.map(Quota::new),
                 scope_call_limit: self.scope_call_limit,
                 scopes: BTreeMap::new(),
                 preparing: 0,
@@ -224,7 +232,8 @@ pub(crate) struct State {
     message_limits: MessageLimits,
     async_event_wait_limit: usize,
     task_limit: usize,
-    call_quota: Option<Arc<CallQuota>>,
+    task_quota: Option<Arc<Quota>>,
+    call_quota: Option<Arc<Quota>>,
     scope_call_limit: Option<NonZeroUsize>,
     preparing: usize,
     pub(crate) events_changed: Arc<Condvar>,
@@ -238,7 +247,7 @@ impl State {
             std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(Scope::new(
                 self.message_limits,
                 self.scope_call_limit,
-                self.task_limit,
+                TaskPool::new(self.task_limit, self.task_quota.clone()),
                 self.async_event_wait_limit,
             )),
             std::collections::btree_map::Entry::Vacant(_) => {
@@ -324,7 +333,7 @@ pub(crate) struct Scope {
     preparations_issued: u64,
     preparing_components: BTreeMap<&'static str, usize>,
     task_pool: Arc<TaskPool>,
-    call_quota: Option<Arc<CallQuota>>,
+    call_quota: Option<Arc<Quota>>,
     pub(crate) messages: Messages,
     pub(crate) event_waits: EventWaits,
 }
@@ -333,7 +342,7 @@ impl Scope {
     fn new(
         message_limits: MessageLimits,
         call_limit: Option<NonZeroUsize>,
-        task_limit: usize,
+        task_pool: TaskPool,
         async_event_wait_limit: usize,
     ) -> Self {
         Self {
@@ -348,8 +357,8 @@ impl Scope {
             preparing: 0,
             preparations_issued: 0,
             preparing_components: BTreeMap::new(),
-            task_pool: Arc::new(TaskPool::new(task_limit)),
-            call_quota: call_limit.map(CallQuota::new),
+            task_pool: Arc::new(task_pool),
+            call_quota: call_limit.map(Quota::new),
             messages: Messages::new(message_limits),
             event_waits: EventWaits::new(async_event_wait_limit),
         }
@@ -1920,8 +1929,8 @@ impl Generation {
     fn admit(
         self: &Arc<Self>,
         component: &'static str,
-        scope_quota: Option<&Arc<CallQuota>>,
-        kernel_quota: Option<&Arc<CallQuota>>,
+        scope_quota: Option<&Arc<Quota>>,
+        kernel_quota: Option<&Arc<Quota>>,
     ) -> Result<Admission, CallError> {
         let mut activity = self.gate.state.lock().expect("call gate");
         activity.check_open(component)?;
@@ -2056,8 +2065,8 @@ impl Gate {
 
 pub(crate) struct Admission {
     generation: Arc<Generation>,
-    scope_permit: Option<CallPermit>,
-    kernel_permit: Option<CallPermit>,
+    scope_permit: Option<Permit>,
+    kernel_permit: Option<Permit>,
 }
 
 impl Admission {

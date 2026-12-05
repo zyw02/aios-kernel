@@ -50,6 +50,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K35 | 宿主批准的装配影响与实际启动不一致，或目标状态变化后仍使用旧预览 | 预览与准备共用同一套留用规则。准备时复核作用域身份和修订、目标组件登记和可用性变化记录 | `previews_match_instance_changes_without_starting_or_reserving_components`、`previews_detect_selected_availability_and_factory_changes_without_a_new_revision` |
 | K36 | 外部装配配置中的同名服务接到错误接口，或配置文本释放后依赖地址失效 | 通过已登记依赖的接口、主版本和角色解析地址。规划再次校验实际选择的提供者和最低次版本。计划只保存清单声明的地址 | `borrowed_route_names_are_checked_against_registered_contracts`、`runtime_configured_names_produce_the_same_bindings_as_typed_selections` |
 | K37 | 多主题消息历史累计占用作用域内存，或者跨主题淘汰使订阅者漏报丢失 | 限定作用域内历史总条数和可选载荷额度，超限时淘汰最旧消息。单条超限在更改历史之前拒绝。保留主题最后淘汰的序号，使订阅者被唤醒后仍能读到丢失标记。载荷析构在状态锁外执行 | TLA+ `MessageRetention`，以及跨主题淘汰、超限拒绝和锁外析构的 Rust 测试 |
+| K38 | 多个作用域各自符合任务上限却累计超出设备容量，或仅发出取消信号就过早释放额度 | 各作用域共享可配置的内核任务额度。任务票据持有额度，直到候选放弃或任务及其资源持有结束 | `kernel_task_budget_spans_scopes_preparation_and_retirement`、`startup_failure_returns_already_reserved_tasks_to_the_scope` |
 
 ## 形式化检查及范围
 

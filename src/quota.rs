@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::CallError;
 
-pub(crate) struct CallQuota {
+pub(crate) struct Quota {
     limit: NonZeroUsize,
     in_use: AtomicUsize,
 }
 
-impl CallQuota {
+impl Quota {
     pub(crate) fn new(limit: NonZeroUsize) -> Arc<Self> {
         Arc::new(Self {
             limit,
@@ -20,21 +20,21 @@ impl CallQuota {
     pub(crate) fn acquire(
         self: &Arc<Self>,
         full: impl FnOnce(usize) -> CallError,
-    ) -> Result<CallPermit, CallError> {
+    ) -> Result<Permit, CallError> {
         let limit = self.limit.get();
-        // The gate synchronizes service ownership; this counter only limits admission.
+        // Call and task owners synchronize lifecycle state separately.
         self.in_use
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_use| {
                 (in_use < limit).then(|| in_use + 1)
             })
             .map_err(|_| full(limit))?;
-        Ok(CallPermit(self.clone()))
+        Ok(Permit(self.clone()))
     }
 }
 
-pub(crate) struct CallPermit(Arc<CallQuota>);
+pub(crate) struct Permit(Arc<Quota>);
 
-impl Drop for CallPermit {
+impl Drop for Permit {
     fn drop(&mut self) {
         self.0.in_use.fetch_sub(1, Ordering::Relaxed);
     }

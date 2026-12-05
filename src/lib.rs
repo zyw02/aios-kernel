@@ -3,12 +3,12 @@
 
 mod assembly;
 mod availability;
-mod call_quota;
 mod component_batch;
 mod configuration;
 mod event;
 mod exclusive;
 mod message;
+mod quota;
 mod registry;
 mod resource;
 mod runtime;

@@ -2176,10 +2176,72 @@ fn parallel_candidates_share_task_budget_without_sharing_ownership() {
 }
 
 #[test]
+fn kernel_task_budget_spans_scopes_preparation_and_retirement() {
+    let timeout = Duration::from_secs(5);
+    let (started, ready) = mpsc::channel();
+    let (cancelled, cancellation) = mpsc::channel();
+    let (finish, done) = mpsc::channel();
+    let done = Arc::new(Mutex::new(Some(done)));
+    let mut builder = KernelBuilder::new();
+    builder.kernel_task_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "store", "still serving");
+    builder
+        .register(Manifest::new("worker"), move |ctx| {
+            let (started, cancelled, done) = (started.clone(), cancelled.clone(), done.clone());
+            ctx.spawn_on_activation("held across phases", move |signal| {
+                let done = done.lock().unwrap().take().expect("one admitted worker");
+                started.send(())?;
+                assert!(signal.wait(timeout));
+                cancelled.send(())?;
+                done.recv_timeout(timeout)?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("device", &["store"]).unwrap())
+        .unwrap();
+    let service = kernel.service::<Store>("device").unwrap();
+    let attempt = || {
+        service
+            .call(|store, ctx| {
+                assert_eq!(store, "still serving");
+                ctx.spawn_task("device work", |_| Ok(()))
+            })
+            .unwrap()
+    };
+
+    let candidate = kernel.prepare("edge", &["worker"]).unwrap();
+    assert_eq!(attempt(), Err(CallError::KernelTaskLimit(1)));
+    assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop(candidate);
+
+    let replacement = kernel.prepare("edge", &["worker"]).unwrap();
+    kernel.commit(replacement).unwrap();
+    ready.recv_timeout(timeout).unwrap();
+    assert_eq!(attempt(), Err(CallError::KernelTaskLimit(1)));
+    kernel.commit(kernel.prepare("edge", &[]).unwrap()).unwrap();
+    cancellation.recv_timeout(timeout).unwrap();
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 1);
+    assert_eq!(attempt(), Err(CallError::KernelTaskLimit(1)));
+
+    finish.send(()).unwrap();
+    assert_eq!(kernel.collect_retired(timeout).pending, 0);
+    assert_eq!(attempt(), Ok(()));
+    kernel
+        .commit(kernel.prepare("device", &[]).unwrap())
+        .unwrap();
+    assert_eq!(kernel.collect_retired(timeout).pending, 0);
+}
+
+#[test]
 fn startup_failure_returns_already_reserved_tasks_to_the_scope() {
     let (entered, observed) = mpsc::channel();
     let mut builder = KernelBuilder::new();
     builder.task_limit(NonZeroUsize::MIN);
+    builder.kernel_task_limit(NonZeroUsize::MIN);
     builder
         .register(Manifest::new("a-worker"), move |ctx| {
             let entered = entered.clone();

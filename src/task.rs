@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::message::WakeBatch;
+use crate::quota::{Permit, Quota};
 use crate::resource::Resources;
 use crate::runtime::{State, run_component};
 use crate::{CallError, Plan, StartResult, TaskFailure, TaskInfo};
@@ -52,6 +53,7 @@ pub(crate) struct TaskPool {
     state: Mutex<TaskState>,
     changed: Condvar,
     limit: usize,
+    kernel_quota: Option<Arc<Quota>>,
 }
 
 #[derive(Default)]
@@ -63,11 +65,12 @@ struct TaskState {
 }
 
 impl TaskPool {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize, kernel_quota: Option<Arc<Quota>>) -> Self {
         Self {
             state: Mutex::new(TaskState::default()),
             changed: Condvar::new(),
             limit,
+            kernel_quota,
         }
     }
 
@@ -88,6 +91,11 @@ impl TaskPool {
             .next
             .checked_add(1)
             .ok_or_else(|| CallError::TaskStart("task identifiers exhausted".into()))?;
+        let kernel_permit = self
+            .kernel_quota
+            .as_ref()
+            .map(|quota| quota.acquire(CallError::KernelTaskLimit))
+            .transpose()?;
         state.next = id;
         state.tasks.insert(
             id,
@@ -106,6 +114,7 @@ impl TaskPool {
             owner: owner.clone(),
             critical,
             failure: None,
+            kernel_permit,
         })
     }
 
@@ -234,6 +243,7 @@ pub(crate) struct TaskTicket {
     owner: Arc<TaskOwner>,
     critical: bool,
     failure: Option<String>,
+    kernel_permit: Option<Permit>,
 }
 
 impl TaskTicket {
@@ -322,6 +332,7 @@ impl Drop for TaskTicket {
                 .failures
                 .push_back((owner, TaskFailure { task, reason }));
         }
+        drop(self.kernel_permit.take());
         self.pool.changed.notify_all();
     }
 }

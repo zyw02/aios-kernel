@@ -125,7 +125,7 @@ impl StartContext<'_> {
 
     /// Reserve a managed background task for this component. Its callback can
     /// start after publication and its resources remain available until it exits.
-    /// The reservation counts against the scope's task limit during preparation.
+    /// Preparation uses both the scope limit and any configured kernel task limit.
     pub fn spawn_on_activation(
         &mut self,
         name: &str,
@@ -529,6 +529,7 @@ pub enum CallError {
     KernelCallLimit(usize),
     TaskOutsideCall,
     TaskLimit(usize),
+    KernelTaskLimit(usize),
     TaskStart(String),
 }
 
@@ -572,6 +573,9 @@ impl fmt::Display for CallError {
             }
             Self::TaskLimit(limit) => {
                 write!(f, "the scope reached its background task limit of {limit}")
+            }
+            Self::KernelTaskLimit(limit) => {
+                write!(f, "the kernel reached its background task limit of {limit}")
             }
             Self::TaskStart(reason) => write!(f, "failed to start background work: {reason}"),
         }
