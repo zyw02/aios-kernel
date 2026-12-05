@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::service::{Bindings, Started};
 use crate::{
-    AssemblyError, CallContext, CallError, Catalog, Manifest, Plan, Service, ServiceHandle,
-    StartContext, StartResult,
+    AssemblyError, CallContext, CallError, Catalog, CommitEvent, EventBatch, EventCursor,
+    EventError, Manifest, Plan, Service, ServiceHandle, StartContext, StartResult,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -17,6 +18,7 @@ type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + S
 pub struct KernelBuilder {
     catalog: Catalog,
     startup: BTreeMap<&'static str, Start>,
+    event_capacity: Option<NonZeroUsize>,
 }
 
 impl KernelBuilder {
@@ -35,11 +37,18 @@ impl KernelBuilder {
         Ok(())
     }
 
+    /// Number of recent commit events retained for each scope. Defaults to 32.
+    pub fn event_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
+        self.event_capacity = Some(capacity);
+        self
+    }
+
     pub fn build(self) -> Kernel {
         Kernel {
             catalog: self.catalog,
             startup: self.startup,
             identity: Arc::new(()),
+            event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             state: Mutex::new(State::default()),
         }
     }
@@ -50,6 +59,7 @@ pub struct Kernel {
     catalog: Catalog,
     startup: BTreeMap<&'static str, Start>,
     identity: Arc<()>,
+    event_capacity: usize,
     state: Mutex<State>,
 }
 
@@ -57,6 +67,7 @@ pub struct Kernel {
 struct State {
     active: BTreeMap<String, Arc<Generation>>,
     retired: Vec<Arc<Generation>>,
+    events: BTreeMap<String, VecDeque<CommitEvent>>,
 }
 
 impl State {
@@ -64,6 +75,16 @@ impl State {
         self.active
             .get(scope)
             .map_or(0, |generation| generation.revision)
+    }
+
+    fn status(&self, scope: &str) -> ScopeStatus {
+        let components = self.active.get(scope).map_or_else(Vec::new, |generation| {
+            generation.plan.startup_order().to_vec()
+        });
+        ScopeStatus {
+            revision: self.revision(scope),
+            components,
+        }
     }
 }
 
@@ -165,22 +186,69 @@ impl Kernel {
         if let Some(previous) = state.active.get(&generation.scope) {
             previous.gate.close();
         }
+        let scope = generation.scope.clone();
         let revision = generation.revision;
+        let components = generation.plan.startup_order().to_vec();
         if let Some(previous) = state.active.insert(generation.scope.clone(), generation) {
             state.retired.push(previous);
         }
+        let journal = state.events.entry(scope.clone()).or_default();
+        if journal.len() == self.event_capacity {
+            journal.pop_front();
+        }
+        journal.push_back(CommitEvent {
+            scope,
+            revision,
+            components,
+        });
         Ok(revision)
     }
 
     pub fn status(&self, scope: &str) -> ScopeStatus {
-        let state = self.state.lock().expect("kernel state");
-        let components = state.active.get(scope).map_or_else(Vec::new, |generation| {
-            generation.plan.startup_order().to_vec()
-        });
-        ScopeStatus {
-            revision: state.revision(scope),
-            components,
+        self.state.lock().expect("kernel state").status(scope)
+    }
+
+    /// Start from the current committed snapshot and observe later revisions.
+    pub fn subscribe(&self, scope: &str) -> (ScopeStatus, EventCursor) {
+        let status = self.status(scope);
+        let cursor = EventCursor {
+            owner: Arc::downgrade(&self.identity),
+            scope: scope.to_owned(),
+            revision: status.revision,
+        };
+        (status, cursor)
+    }
+
+    /// Read pending commit notifications without running subscriber code in the kernel.
+    pub fn poll_events(&self, cursor: &mut EventCursor) -> Result<EventBatch, EventError> {
+        if !cursor
+            .owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&self.identity, &owner))
+        {
+            return Err(EventError);
         }
+        let state = self.state.lock().expect("kernel state");
+        let Some(journal) = state.events.get(&cursor.scope) else {
+            return Ok(EventBatch::Events(Vec::new()));
+        };
+        if journal
+            .front()
+            .is_some_and(|first| cursor.revision < first.revision - 1)
+        {
+            let status = state.status(&cursor.scope);
+            cursor.revision = status.revision;
+            return Ok(EventBatch::Resync(status));
+        }
+        let events: Vec<_> = journal
+            .iter()
+            .filter(|event| event.revision > cursor.revision)
+            .cloned()
+            .collect();
+        if let Some(last) = events.last() {
+            cursor.revision = last.revision;
+        }
+        Ok(EventBatch::Events(events))
     }
 
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
