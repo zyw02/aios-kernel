@@ -40,7 +40,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K25 | 异步挂起和取消过程中提前清理依赖，或调用恢复后进入已撤回的依赖 | 从首次成功准入到回调 Future 完成析构持续持有调用视图。每次进入依赖重新检查可用性 | `async_calls_keep_their_original_named_dependency_during_reconfiguration`、`dropping_an_async_call_unpins_the_retiring_instance_after_dropping_its_future`、`async_calls_cannot_enter_a_dependency_after_its_fault_is_reported`，以及异步借用逃逸的编译失败测试 |
 | K26 | 大量挂起调用持续占用资源，或被拒绝的调用遗留额度 | 作用域与内核可限制在途顶层调用数。额度覆盖现行和退役修订，通过调用生命周期释放 | `scope_call_limit_counts_async_calls_through_retirement`、`kernel_call_limit_rolls_back_rejected_and_unwound_admissions` |
 | K27 | 批次校验失败留下部分声明，或准备中的组件读到不一致的清单和工厂 | 先在私有快照校验整个批次，再发布完整注册表。候选准备始终使用同一份注册快照 | `a_live_catalog_update_preserves_preparing_assemblies_and_registers_new_dependencies`、`failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog` |
-| K28 | 仍在使用的组件被撤销，或同名重新登记后沿用旧工厂和旧就绪状态 | 撤销前原子检查所有作用域持有关系。准备前复核工厂身份。撤销时废止待提交的旧可用性报告 | `unregister_requires_release_by_live_preparing_and_retiring_assemblies`、`registering_a_removed_component_requires_new_availability_evidence`、`a_plan_from_before_reregistration_cannot_reserve_the_new_registration` |
+| K28 | 仍在使用的组件被撤销，或同名重新登记后沿用旧工厂和旧就绪状态 | 撤销前原子检查所有作用域持有关系。准备前复核工厂身份。撤销时废止待提交的旧可用性报告 | TLA+ `OutstandingWorkRetainsItsRegistration`，以及持有检查、旧报告和旧规划的 Rust 回归测试 |
 
 ## 形式化检查及范围
 
@@ -54,7 +54,9 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/ScopeLifetime.tla` 检查作用域创建、关闭、排空与同名再建。模型有三个候选位置、三个作用域名、每个名称最多两个实例和两个全局作用域名额。TLC 检查并行候选和作用域容量、关闭后的准入，以及候选和在途工作结束前作用域不能释放。作用域清理回调与事件游标由 Rust 集成测试覆盖。
 
-`verification/ExclusiveResources.tla` 检查三个实例竞争两个独占资源的过程。其中一个实例必须同时取得两项资源。模型允许启动、退役、在途工作、清理和恢复指令交错，最多产生两次清理故障。TLC 检查实例全程持有所声明的资源、清理失败时资源仍无法分配，以及恢复指令只清除它观察到的故障。GitHub Actions 使用 `verification/check.sh` 执行六个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/ExclusiveResources.tla` 检查三个实例竞争两个独占资源的过程。其中一个实例必须同时取得两项资源。模型允许启动、退役、在途工作、清理和恢复指令交错，最多产生两次清理故障。TLC 检查实例全程持有所声明的资源、清理失败时资源仍无法分配，以及恢复指令只清除它观察到的故障。
+
+`verification/ComponentRegistry.tla` 检查两个组件、两个装配位置和最多三次批量登记。登记、规划、准备、发布、退役及撤销可以交错。TLC 检查已准备、已发布和退役中的装配始终持有正确的登记身份。待提交的可用性报告和批次契约校验由 Rust 测试覆盖。GitHub Actions 使用 `verification/check.sh` 执行七个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 
