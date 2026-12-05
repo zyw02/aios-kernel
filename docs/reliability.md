@@ -63,7 +63,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K48 | 热切换或并行候选同时占用过多实例，或旧实例仍有引用或正在清理时便归还容量 | 候选启动前批量预留作用域和内核名额。按实例持有名额，留用时保持原预留，失败或排空后归还 | TLA+ `InstanceCapacity` 及 Rust 的私有候选、调用排空、清理和启动失败用例 |
 | K49 | 宿主已撤销候选，候选仍启动后续组件、发布服务或隐藏清理错误 | 独立控制对象接纳一次取消请求，唤醒协作启动。发布前与取消竞争同一个决策点，失败后清理候选并返回清理错误 | TLA+ `CancelledCandidateCannotAdvance` 和 Rust 的启动等待、就绪取消与并发提交用例 |
 | K50 | 异步启动挂起后依赖被提前释放，或中断时遗漏已登记的清理及独占资源故障 | 每次轮询先验证启动资格。私有准备保持依赖和名额，Future 析构先于任务与组件清理，捕获的析构错误纳入已有的独占资源保护 | `async_native_startup_uses_private_dependencies_and_typed_configuration` 和 `suspended_async_startup_disposes_its_future_before_private_cleanup` |
-| K51 | 失效的异步候选一直挂起，耗尽装配名额或独占资源 | 使用同一个状态锁核验候选资格、保存当前执行器唤醒句柄，以及撤下失效候选的等待。作用域关闭、修订推进和目标可用性变化在锁外唤醒 | `suspended_async_startup_disposes_its_future_before_private_cleanup` 和 `availability_wakes_only_affected_async_startups_even_without_a_revision` |
+| K51 | 失效的异步候选一直挂起，耗尽装配名额或独占资源 | 使用同一个状态锁核验候选资格、保存当前执行器唤醒句柄，以及撤下失效候选的等待。作用域关闭、修订推进和目标可用性变化在锁外唤醒 | TLA+ `InvalidStartupReleases`，以及 `availability_changes_during_async_startup_poll_still_schedule_cleanup` 等 Rust 回归用例 |
 | K52 | 等待异步替代服务就绪或取消时，故障服务仍可接纳调用或重新可见 | 先应用可用性并撤回故障分支，再等待私有启动。撤回生效后不随候选撤销。重试校验快照并按最新可用性重新解析依赖 | `async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement` |
 
 ## 形式化检查及范围
@@ -86,7 +86,11 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/TaskActivation.tla` 含两个作用域的五个候选，每个作用域至多变更两次修订。每个作用域有两个任务名额，内核合计有三个。模型将发布、发出启动信号和任务准入分开，检查各作用域共享内核额度、提交和撤回只影响本作用域、任务只随所属实例生效、任务退出前组件不能回收。模型还检查一个实例的回收独立于其他候选持有的任务名额。
 
-`verification/InstanceCapacity.tla` 有两个作用域、四个实例身份和三个装配视图位置。每个作用域拥有两个名额，内核合计三个。模型允许私有预留、启动、留用、发布、调用、退役和释放交错。TLC 检查各级容量、视图只能访问仍占名额的实例，以及最后一个视图释放后才允许回收名额。失败回调和资源析构由 Rust 用例验证。GitHub Actions 使用 `verification/check.sh` 执行十个模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/InstanceCapacity.tla` 有两个作用域、四个实例身份和三个装配视图位置。每个作用域拥有两个名额，内核合计三个。模型允许私有预留、启动、留用、发布、调用、退役和释放交错。TLC 检查各级容量、视图只能访问仍占名额的实例，以及最后一个视图释放后才允许回收名额。失败回调和资源析构由 Rust 用例验证。
+
+`verification/StartupWake.tla` 有两个候选和两个作用域。两个候选可同处一个作用域，也可各处一个作用域。模型区分登记唤醒、初始化 Future 轮询、挂起、投递唤醒与回收，允许至多三次关停、修订推进或目标可用性变化。TLC 检查失效等待必有可投递的唤醒，同时检查无关变化不会唤醒仍有效的候选。在已进入的轮询能返回、唤醒会投递、宿主会调度且清理能完成的假设下，检查启动中失效的候选最终释放占用。Rust 并发测试另外验证唤醒发生在原轮询返回前的资源持有与回收。
+
+GitHub Actions 使用 `verification/check.sh` 执行十一套模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 

@@ -4388,6 +4388,94 @@ fn availability_wakes_only_affected_async_startups_even_without_a_revision() {
 }
 
 #[test]
+fn availability_changes_during_async_startup_poll_still_schedule_cleanup() {
+    struct Scheduled(mpsc::Sender<()>);
+    impl Wake for Scheduled {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (poll_entered, entered) = mpsc::channel();
+    let (yield_now, allow_yield) = mpsc::channel();
+    let allow_yield = Arc::new(Mutex::new(allow_yield));
+    let (cleanup_done, cleaned) = mpsc::channel();
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_async(
+            Manifest::new("target").reserves_exclusively("device-lock"),
+            move |ctx| {
+                let poll_entered = poll_entered.clone();
+                let allow_yield = allow_yield.clone();
+                let cleanup_done = cleanup_done.clone();
+                Box::pin(async move {
+                    ctx.defer(move |_| {
+                        cleanup_done.send(())?;
+                        Ok(())
+                    });
+                    poll_fn(|_| {
+                        poll_entered.send(()).unwrap();
+                        allow_yield.lock().unwrap().recv_timeout(timeout).unwrap();
+                        Poll::Pending
+                    })
+                    .await
+                })
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("replacement").reserves_exclusively("device-lock"),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    kernel.open_scope("device", ScopeLimits::default()).unwrap();
+    let registry = kernel.registry("device").unwrap();
+    let observation = kernel.begin_availability_observation(&registry).unwrap();
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let (notify, scheduled) = mpsc::channel();
+            let waker = Waker::from(Arc::new(Scheduled(notify)));
+            let mut context = Context::from_waker(&waker);
+            let selected = [ComponentSelection::new("target")];
+            let preparing = kernel.prepare_configured_async("device", &selected, None);
+            let mut preparing = std::pin::pin!(preparing);
+            assert!(preparing.as_mut().poll(&mut context).is_pending());
+            // A passive component never asks for a second poll itself.
+            scheduled.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                preparing.as_mut().poll(&mut context),
+                Poll::Ready(Err(PrepareError::AvailabilityChanged("target")))
+            ));
+        });
+
+        entered.recv_timeout(timeout).unwrap();
+        let status = kernel.report_availability(observation, &[]).unwrap();
+        assert_eq!(status.revision, 0);
+        let usage = kernel.scope_usage("device").unwrap();
+        assert_eq!((usage.preparations, usage.component_instances), (1, 1));
+        assert!(matches!(
+            kernel.prepare("other", &["replacement"]),
+            Err(PrepareError::ExclusiveResourceBusy {
+                resource: "device-lock",
+                ..
+            })
+        ));
+        assert!(cleaned.try_recv().is_err());
+        yield_now.send(()).unwrap();
+        worker.join().unwrap();
+    });
+    cleaned.recv_timeout(timeout).unwrap();
+    assert!(entered.try_recv().is_err());
+    let usage = kernel.scope_usage("device").unwrap();
+    assert_eq!((usage.preparations, usage.component_instances), (0, 0));
+    assert!(kernel.prepare("other", &["replacement"]).is_ok());
+}
+
+#[test]
 fn async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "base", "healthy");
