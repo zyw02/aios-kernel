@@ -273,6 +273,11 @@ impl Catalog {
         self.manifests.values()
     }
 
+    pub(crate) fn remove_components(&mut self, removed: &BTreeSet<&'static str>) {
+        // Keep canonical interface and topic types valid for existing snapshots.
+        self.manifests.retain(|id, _| !removed.contains(id));
+    }
+
     /// Resolve one scope's selected components without executing component code.
     pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
         let mut manifests = BTreeMap::new();

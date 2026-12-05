@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::configuration::{Configuration, ConfigurationType};
@@ -11,6 +13,12 @@ type Start =
 pub(crate) struct Factory {
     pub(crate) configuration: Option<ConfigurationType>,
     pub(crate) start: Start,
+}
+
+impl Factory {
+    pub(crate) fn same_registration(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.start, &other.start)
+    }
 }
 
 /// Native component declarations and factories for a single registry update.
@@ -86,4 +94,40 @@ impl ComponentBatch {
             factories,
         })
     }
+
+    pub(crate) fn without(&self, removed: &BTreeSet<&'static str>) -> Self {
+        let mut catalog = self.catalog.as_ref().clone();
+        catalog.remove_components(removed);
+        Self {
+            catalog: Arc::new(catalog),
+            factories: self
+                .factories
+                .iter()
+                .filter(|(id, _)| !removed.contains(*id))
+                .map(|(&id, factory)| (id, factory.clone()))
+                .collect(),
+        }
+    }
 }
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum UnregisterError {
+    UnknownComponent(String),
+    InUse {
+        scope: String,
+        component: &'static str,
+    },
+}
+
+impl fmt::Display for UnregisterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownComponent(id) => write!(f, "component {id} is not registered"),
+            Self::InUse { scope, component } => {
+                write!(f, "component {component} is still held by scope {scope}")
+            }
+        }
+    }
+}
+
+impl Error for UnregisterError {}

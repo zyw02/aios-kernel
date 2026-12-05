@@ -20,7 +20,7 @@ pub use assembly::{
     ServiceConsumer, ServiceId, ServiceKey, Suspension, SuspensionReason,
 };
 pub use availability::{AvailabilityError, AvailabilityObservation};
-pub use component_batch::ComponentBatch;
+pub use component_batch::{ComponentBatch, UnregisterError};
 pub use configuration::ComponentSelection;
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
 pub use exclusive::ExclusiveResourceFailure;

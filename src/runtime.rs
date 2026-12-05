@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
 use crate::call_quota::{CallPermit, CallQuota};
+use crate::component_batch::Factory;
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
@@ -20,12 +21,14 @@ use crate::{
     EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
     RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
     ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
+    UnregisterError,
 };
 
 struct ResolvedSelection {
     plan: Plan,
     configurations: Configurations,
-    components: Arc<ComponentBatch>,
+    catalog: Arc<Catalog>,
+    factories: BTreeMap<&'static str, Factory>,
 }
 
 impl ResolvedSelection {
@@ -38,7 +41,8 @@ impl ResolvedSelection {
             Self {
                 plan,
                 configurations: self.configurations,
-                components: self.components,
+                catalog: self.catalog,
+                factories: self.factories,
             },
             suspended,
         )
@@ -265,6 +269,7 @@ pub(crate) struct Scope {
     observations_issued: u64,
     observations_applied: u64,
     preparing: usize,
+    preparing_components: BTreeMap<&'static str, usize>,
     call_quota: Option<Arc<CallQuota>>,
     pub(crate) messages: Messages,
 }
@@ -281,6 +286,7 @@ impl Scope {
             observations_issued: 0,
             observations_applied: 0,
             preparing: 0,
+            preparing_components: BTreeMap::new(),
             call_quota: call_limit.map(CallQuota::new),
             messages: Messages::new(message_capacity),
         }
@@ -295,6 +301,15 @@ impl Scope {
 
     fn ready_to_purge(&self) -> bool {
         self.phase == ScopePhase::Closing && self.preparing == 0 && self.retired.is_empty()
+    }
+
+    fn holds_component(&self, id: &str) -> bool {
+        self.preparing_components.contains_key(id)
+            || self
+                .active
+                .iter()
+                .chain(self.retired.iter().map(|retired| &retired.generation))
+                .any(|generation| generation.plan.dependencies(id).is_some())
     }
 
     fn matches_registry(&self, snapshot: &RegistrySnapshot) -> bool {
@@ -561,6 +576,45 @@ impl Kernel {
         Ok(())
     }
 
+    /// Remove a batch after all scopes release its components. Canonical
+    /// interface and topic types remain valid for existing readers.
+    pub fn unregister_components(&self, selected: &[&str]) -> Result<(), UnregisterError> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let previous = {
+            let mut state = self.state.lock().expect("kernel state");
+            let mut components = self.components.write().expect("component registry");
+            let removed: BTreeSet<_> = selected
+                .iter()
+                .map(|&id| {
+                    components
+                        .catalog
+                        .manifest(id)
+                        .map(|manifest| manifest.id)
+                        .ok_or_else(|| UnregisterError::UnknownComponent(id.to_owned()))
+                })
+                .collect::<Result<_, _>>()?;
+            for (name, scope) in &state.scopes {
+                if let Some(&component) = removed.iter().find(|&&id| scope.holds_component(id)) {
+                    return Err(UnregisterError::InUse {
+                        scope: name.clone(),
+                        component,
+                    });
+                }
+            }
+            let replacement = Arc::new(components.without(&removed));
+            for scope in state.scopes.values_mut() {
+                scope.availability.forget_components(&removed);
+                // Outstanding complete reports may describe the removed registration.
+                scope.observations_applied = scope.observations_issued;
+            }
+            std::mem::replace(&mut *components, replacement)
+        };
+        drop(previous);
+        Ok(())
+    }
+
     fn registered_components(&self) -> Arc<ComponentBatch> {
         // Retain metadata for preparation without holding the registry lock across callbacks.
         self.components.read().expect("component registry").clone()
@@ -651,20 +705,20 @@ impl Kernel {
         &self,
         selected: &[ComponentSelection<'_>],
     ) -> Result<Plan, PrepareError> {
-        Ok(self.resolve_selection(selected)?.plan)
+        Ok(Self::resolve_selection(&self.registered_components(), selected)?.plan)
     }
 
     fn resolve_selection(
-        &self,
+        components: &ComponentBatch,
         selected: &[ComponentSelection<'_>],
     ) -> Result<ResolvedSelection, PrepareError> {
-        let components = self.registered_components();
         let names: Vec<_> = selected.iter().map(ComponentSelection::id).collect();
         let plan = components
             .catalog
             .plan(&names)
             .map_err(PrepareError::Plan)?;
         let mut configurations = Configurations::new();
+        let mut factories = BTreeMap::new();
         for choice in selected {
             let (&id, factory) = components
                 .factories
@@ -685,12 +739,29 @@ impl Kernel {
                     configurations.insert(id, value.clone());
                 }
             }
+            factories.insert(id, factory.clone());
         }
         Ok(ResolvedSelection {
             plan,
             configurations,
-            components,
+            catalog: components.catalog.clone(),
+            factories,
         })
+    }
+
+    // Called with the state lock held, so removal cannot race a successful check.
+    fn check_registration(&self, selection: &ResolvedSelection) -> Result<(), PrepareError> {
+        let components = self.components.read().expect("component registry");
+        for (&id, factory) in &selection.factories {
+            if !components
+                .factories
+                .get(id)
+                .is_some_and(|registered| registered.same_registration(factory))
+            {
+                return Err(PrepareError::RegistrationChanged(id));
+            }
+        }
+        Ok(())
     }
 
     /// Validate and start a candidate privately. A failed candidate leaves the
@@ -733,7 +804,7 @@ impl Kernel {
         selected: &[ComponentSelection<'_>],
         snapshot: Option<&RegistrySnapshot>,
     ) -> Result<Prepared, PrepareError> {
-        let selection = self.resolve_selection(selected)?;
+        let selection = Self::resolve_selection(&self.registered_components(), selected)?;
         let preparation = {
             let mut state = self.state.lock().expect("kernel state");
             if let Some(snapshot) = snapshot
@@ -756,6 +827,7 @@ impl Kernel {
         selection: &ResolvedSelection,
         availability: Option<AvailabilityBasis>,
     ) -> Result<Preparation, PrepareError> {
+        self.check_registration(selection)?;
         if let Some(scope) = state.scopes.get(name) {
             scope.check_open(name)?;
             if let Some(id) = scope.unavailable(&selection.plan) {
@@ -773,9 +845,14 @@ impl Kernel {
         }
         let scope = state.scope_or_insert(name, self.scope_limit)?;
         scope.preparing += 1;
+        let components: Vec<_> = selection.factories.keys().copied().collect();
+        for &id in &components {
+            *scope.preparing_components.entry(id).or_default() += 1;
+        }
         let permit = PreparationPermit {
             state: Arc::downgrade(&self.state),
             scope: name.to_owned(),
+            components,
         };
         let availability = availability
             .unwrap_or_else(|| scope.availability.capture(selection.plan.startup_order()));
@@ -831,7 +908,9 @@ impl Kernel {
             ReconcileAvailability::Report { scope, .. } => *scope,
             ReconcileAvailability::Recorded(snapshot) => &snapshot.scope,
         };
-        let target = self.resolve_selection(configured);
+        // Keep these factory owners outside the state lock, even on a rejected selection.
+        let registered = self.registered_components();
+        let target = Self::resolve_selection(&registered, configured);
         let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
             let target = match target {
@@ -875,6 +954,8 @@ impl Kernel {
                 .capture(target.plan.startup_order());
             let (target, suspended) = target.filter_available(&current_scope.availability);
             if current_scope.matches_selection(&target) {
+                self.check_registration(&target)
+                    .map_err(ReconcileError::Prepare)?;
                 return Ok(ReconcileReport {
                     revision: current_scope.revision(),
                     suspended,
@@ -885,6 +966,7 @@ impl Kernel {
                 .map_err(ReconcileError::Prepare)?;
             (target, suspended, preparation)
         };
+        drop(registered);
         let prepared = self
             .prepare_plan(scope, target, preparation)
             .map_err(ReconcileError::Prepare)?;
@@ -911,7 +993,8 @@ impl Kernel {
         let ResolvedSelection {
             plan,
             configurations,
-            components,
+            catalog,
+            factories,
         } = selection;
         let revision = preparation
             .base_revision
@@ -923,10 +1006,7 @@ impl Kernel {
             .startup_order()
             .iter()
             .filter_map(|&id| {
-                let manifest = components
-                    .catalog
-                    .manifest(id)
-                    .expect("registered component");
+                let manifest = catalog.manifest(id).expect("registered component");
                 let resources = &manifest.exclusive_resources;
                 (!resources.is_empty() && !preparation.resources.contains(id))
                     .then_some((id, resources))
@@ -938,13 +1018,7 @@ impl Kernel {
                 continue;
             }
             preparation.check_current()?;
-            let manifest = Arc::new(
-                components
-                    .catalog
-                    .manifest(id)
-                    .expect("registered component")
-                    .clone(),
-            );
+            let manifest = Arc::new(catalog.manifest(id).expect("registered component").clone());
             let mut component = Started::new(manifest.clone());
             let events = ComponentEvents {
                 state: Arc::downgrade(&self.state),
@@ -952,7 +1026,7 @@ impl Kernel {
                 owner: Arc::new(TaskOwner::new(id, revision)),
                 manifest: manifest.clone(),
             };
-            let start = &components.factories[id];
+            let start = &factories[id];
             let configuration = configurations.get(id);
             let mut lease = leases.remove(id);
             if let Some(lease) = &mut lease {
@@ -1418,6 +1492,7 @@ impl Preparation {
 struct PreparationPermit {
     state: Weak<Mutex<State>>,
     scope: String,
+    components: Vec<&'static str>,
 }
 
 impl Drop for PreparationPermit {
@@ -1430,6 +1505,16 @@ impl Drop for PreparationPermit {
             state.preparing -= 1;
             let scope = state.scopes.get_mut(&self.scope).expect("reserved scope");
             scope.preparing -= 1;
+            for id in &self.components {
+                let held = scope
+                    .preparing_components
+                    .get_mut(id)
+                    .expect("reserved component");
+                *held -= 1;
+                if *held == 0 {
+                    scope.preparing_components.remove(id);
+                }
+            }
             if scope.phase == ScopePhase::Open
                 && scope.preparing == 0
                 && scope.active.is_none()
@@ -1729,6 +1814,7 @@ pub struct PendingRetirement {
 pub enum PrepareError {
     Plan(AssemblyError),
     StaleRegistry,
+    RegistrationChanged(&'static str),
     ConfigurationRequired(&'static str),
     UnexpectedConfiguration(&'static str),
     ConfigurationMismatch {
@@ -1765,6 +1851,9 @@ impl fmt::Display for PrepareError {
         match self {
             Self::Plan(error) => error.fmt(f),
             Self::StaleRegistry => StaleRegistry.fmt(f),
+            Self::RegistrationChanged(id) => {
+                write!(f, "component {id} changed registration during planning")
+            }
             Self::ConfigurationRequired(component) => {
                 write!(f, "component {component} requires configuration")
             }
@@ -1898,5 +1987,38 @@ impl Error for ReconcileError {
             Self::Prepare(error) => Some(error),
             Self::Commit(error) => Some(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_from_before_reregistration_cannot_reserve_the_new_registration() {
+        let mut builder = KernelBuilder::new();
+        builder
+            .register(Manifest::new("component"), |_| Ok(()))
+            .unwrap();
+        let kernel = builder.build();
+        let old = Kernel::resolve_selection(
+            &kernel.registered_components(),
+            &[ComponentSelection::new("component")],
+        )
+        .unwrap();
+
+        kernel.unregister_components(&["component"]).unwrap();
+        let mut added = ComponentBatch::new();
+        added
+            .register(Manifest::new("component"), |_| Ok(()))
+            .unwrap();
+        kernel.register_components(added).unwrap();
+
+        let mut state = kernel.state.lock().unwrap();
+        assert!(matches!(
+            kernel.reserve_preparation(&mut state, "scope", &old, None),
+            Err(PrepareError::RegistrationChanged("component"))
+        ));
+        assert!(!state.scopes.contains_key("scope"));
     }
 }

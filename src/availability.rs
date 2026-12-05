@@ -23,6 +23,15 @@ impl Availability {
         self.usable.as_ref()
     }
 
+    pub(crate) fn forget_components(&mut self, removed: &BTreeSet<&'static str>) {
+        for id in removed {
+            self.changes.remove(id);
+            if let Some(usable) = &mut self.usable {
+                usable.remove(id);
+            }
+        }
+    }
+
     pub(crate) fn record(&mut self, usable: BTreeSet<&'static str>, catalog: &Catalog) {
         let changed: Vec<_> = match &self.usable {
             Some(previous) => previous.symmetric_difference(&usable).copied().collect(),

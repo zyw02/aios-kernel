@@ -9,6 +9,7 @@ use aios_kernel::{
     AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentSelection,
     ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange,
     ScopeClosure, ScopePhase, Service, ServiceId, StaleRegistry, Suspension, SuspensionReason,
+    UnregisterError,
 };
 
 struct Store;
@@ -237,6 +238,146 @@ fn failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog() {
         .unwrap();
     kernel.register_components(corrected).unwrap();
     assert!(kernel.plan(&["a-optional", "z-incompatible"]).is_ok());
+}
+
+#[test]
+fn unregister_requires_release_by_live_preparing_and_retiring_assemblies() {
+    struct FactoryDrop(Arc<AtomicBool>);
+    impl Drop for FactoryDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let released = Arc::new(AtomicBool::new(false));
+    let factory_drop = FactoryDrop(released.clone());
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("driver").provides::<Store>(1), move |ctx| {
+            assert!(!factory_drop.0.load(Ordering::Relaxed));
+            ctx.publish::<Store>(Box::new("driver".into()))
+        })
+        .unwrap();
+    for id in ["independent", "unused"] {
+        builder.register(Manifest::new(id), |_| Ok(())).unwrap();
+    }
+    let kernel = builder.build();
+    let original = kernel.catalog();
+    let selected = ["unused", "driver"];
+    let assert_busy = |scope: &str| {
+        assert_eq!(
+            kernel.unregister_components(&selected),
+            Err(UnregisterError::InUse {
+                scope: scope.into(),
+                component: "driver",
+            })
+        );
+        assert!(Arc::ptr_eq(&kernel.catalog(), &original));
+        assert!(!released.load(Ordering::Relaxed));
+    };
+
+    let candidate = kernel.prepare("candidate", &["driver"]).unwrap();
+    let concurrent_candidate = kernel.prepare("candidate", &["driver"]).unwrap();
+    assert_busy("candidate");
+    drop(candidate);
+    assert_busy("candidate");
+    drop(concurrent_candidate);
+    assert_eq!(
+        kernel.commit(kernel.prepare("live", &["driver"]).unwrap()),
+        Ok(1)
+    );
+    assert_busy("live");
+
+    let previous = kernel.service::<Store>("live").unwrap();
+    let mut call = Box::pin(previous.call_async(|_, _| Box::pin(pending::<()>())));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kernel.commit(kernel.prepare("live", &[]).unwrap()), Ok(2));
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 1);
+    assert_busy("live");
+    drop(call);
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+
+    let independent = kernel.prepare("other", &["independent"]).unwrap();
+    kernel.unregister_components(&selected).unwrap();
+    assert!(released.load(Ordering::Relaxed));
+    let current = kernel.catalog();
+    assert!(current.manifest("driver").is_none());
+    assert!(current.manifest("unused").is_none());
+    assert!(original.manifest("driver").is_some());
+    assert_eq!(previous.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(kernel.commit(independent), Ok(1));
+}
+
+#[test]
+fn registering_a_removed_component_requires_new_availability_evidence() {
+    struct Incompatible;
+    impl Service for Incompatible {
+        const ID: ServiceId = Store::ID;
+        type Api = bool;
+    }
+
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "plugin", "original");
+    builder.register(Manifest::new("host"), |_| Ok(())).unwrap();
+    let kernel = builder.build();
+    let initial = kernel
+        .reconcile("scope", &["host"], &["host", "plugin"])
+        .unwrap();
+    assert_eq!(initial.revision, 1);
+    let inspection = kernel.registry("scope").unwrap();
+    let obsolete = kernel.begin_availability_observation(&inspection).unwrap();
+    kernel.unregister_components(&["plugin"]).unwrap();
+
+    let mut incompatible = ComponentBatch::new();
+    incompatible
+        .register(Manifest::new("plugin").provides::<Incompatible>(1), |ctx| {
+            ctx.publish::<Incompatible>(Box::new(true))
+        })
+        .unwrap();
+    assert!(matches!(
+        kernel.register_components(incompatible),
+        Err(AssemblyError::ServiceContractMismatch {
+            service: Store::ID,
+            ..
+        })
+    ));
+
+    let mut corrected = ComponentBatch::new();
+    corrected
+        .register(Manifest::new("plugin").provides::<Store>(1), |ctx| {
+            ctx.publish::<Store>(Box::new("replacement".into()))
+        })
+        .unwrap();
+    kernel.register_components(corrected).unwrap();
+    let desired = ["host", "plugin"];
+    assert_eq!(
+        kernel.report_availability(obsolete, &desired),
+        Err(AvailabilityError::StaleObservation)
+    );
+    assert!(matches!(
+        kernel.prepare_at(&inspection, &desired),
+        Err(PrepareError::Unavailable("plugin"))
+    ));
+    let current = kernel.begin_availability_observation(&inspection).unwrap();
+    assert_eq!(
+        kernel
+            .report_availability(current, &desired)
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_at(&inspection, &desired).unwrap()),
+        Ok(2)
+    );
+    assert_eq!(
+        kernel
+            .service::<Store>("scope")
+            .unwrap()
+            .call(|value, _| value.clone()),
+        Ok("replacement".into())
+    );
 }
 
 #[test]
