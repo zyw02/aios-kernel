@@ -384,6 +384,7 @@ pub(crate) struct Scope {
     preparing: usize,
     preparations_issued: u64,
     preparing_components: BTreeMap<&'static str, usize>,
+    startup_waiters: Vec<StartupWaiter>,
     task_pool: Arc<TaskPool>,
     call_quota: Option<Arc<Quota>>,
     instance_quota: Arc<Quota>,
@@ -412,6 +413,7 @@ impl Scope {
             preparing: 0,
             preparations_issued: 0,
             preparing_components: BTreeMap::new(),
+            startup_waiters: Vec::new(),
             task_pool: Arc::new(TaskPool::new(
                 limits.background_tasks.get(),
                 kernel_task_quota,
@@ -431,6 +433,26 @@ impl Scope {
     fn check_open(&self, name: &str) -> Result<(), PrepareError> {
         if self.phase != ScopePhase::Open {
             return Err(PrepareError::ScopeClosing(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn check_preparation(
+        &self,
+        name: &str,
+        base_revision: u64,
+        availability: &AvailabilityBasis,
+    ) -> Result<(), PrepareError> {
+        self.check_open(name)?;
+        if let Some(id) = self.availability.changed_component(availability) {
+            return Err(PrepareError::AvailabilityChanged(id));
+        }
+        let current = self.revision();
+        if current != base_revision {
+            return Err(PrepareError::Stale {
+                expected: base_revision,
+                current,
+            });
         }
         Ok(())
     }
@@ -473,6 +495,7 @@ impl Scope {
     fn close(&mut self, wakes: &mut WakeBatch) -> ScopeClosure {
         if self.phase == ScopePhase::Open {
             self.phase = ScopePhase::Closing;
+            self.wake_startups(wakes);
             if let Some(active) = self.active.take() {
                 self.retired.push(Retirement::new(active, None, wakes));
             }
@@ -506,7 +529,6 @@ impl Scope {
         }
         Preparation {
             base_revision: self.revision(),
-            serial: self.preparations_issued,
             availability,
             resources,
             task_pool: self.task_pool.clone(),
@@ -676,11 +698,18 @@ impl Scope {
         })
     }
 
-    fn record(&mut self, event: CommitEvent) {
+    fn record(&mut self, event: CommitEvent, wakes: &mut WakeBatch) {
         if self.events.len() == self.limits.lifecycle_history.get() {
             self.events.pop_front();
         }
         self.events.push_back(event);
+        self.wake_startups(wakes);
+    }
+
+    fn wake_startups(&mut self, wakes: &mut WakeBatch) {
+        for waiter in self.startup_waiters.drain(..) {
+            wakes.push(waiter.waker);
+        }
     }
 
     pub(crate) fn poll_events(&self, revision: &mut u64) -> EventBatch {
@@ -738,16 +767,29 @@ impl Scope {
         }
         self.availability.record(available, catalog);
         if withdrawn.is_empty() {
+            // A private target can change eligibility before any active
+            // component is withdrawn or a lifecycle revision is issued.
+            let availability = &self.availability;
+            for waiter in self.startup_waiters.extract_if(.., |waiter| {
+                availability
+                    .changed_component(&waiter.availability)
+                    .is_some()
+            }) {
+                wakes.push(waiter.waker);
+            }
             return Some(false);
         }
         let revision = self.revision() + 1;
         let components = self.status().components;
-        self.record(CommitEvent {
-            scope: scope.to_owned(),
-            revision,
-            components,
-            change: ScopeChange::Withdrawal(withdrawn),
-        });
+        self.record(
+            CommitEvent {
+                scope: scope.to_owned(),
+                revision,
+                components,
+                change: ScopeChange::Withdrawal(withdrawn),
+            },
+            wakes,
+        );
         Some(true)
     }
 
@@ -771,12 +813,15 @@ impl Scope {
             self.close(wakes);
             return true;
         };
-        self.record(CommitEvent {
-            scope: name.to_owned(),
-            revision,
-            components: self.status().components,
-            change: ScopeChange::CriticalTaskFailure { failure, withdrawn },
-        });
+        self.record(
+            CommitEvent {
+                scope: name.to_owned(),
+                revision,
+                components: self.status().components,
+                change: ScopeChange::CriticalTaskFailure { failure, withdrawn },
+            },
+            wakes,
+        );
         true
     }
 }
@@ -1035,7 +1080,8 @@ impl Kernel {
 
     /// Prepare synchronous and asynchronous components on the caller's executor.
     /// The first poll reserves capacity. Dropping the future discards its private
-    /// work. A cancellation control can wake a suspended startup and report cleanup.
+    /// work. The kernel wakes suspended startup on invalidation or explicit
+    /// cancellation so the executor can poll again and drive cleanup.
     pub async fn prepare_configured_async(
         &self,
         scope: &str,
@@ -1256,6 +1302,7 @@ impl Kernel {
         let permit = PreparationPermit {
             state: Arc::downgrade(&self.state),
             scope: name.to_owned(),
+            serial: scope.preparations_issued,
             components,
         };
         let availability = availability
@@ -1486,7 +1533,7 @@ impl Kernel {
                 owner: Arc::new(TaskOwner::new(
                     manifest.clone(),
                     revision,
-                    preparation.serial,
+                    preparation.permit.serial,
                     Arc::downgrade(&self.state),
                     event_scope.clone(),
                 )),
@@ -1523,12 +1570,10 @@ impl Kernel {
                                         future,
                                         cancellation.as_ref(),
                                         disposal_failure,
-                                        || {
-                                            preparation.permit.check_current(
-                                                preparation.base_revision,
-                                                &preparation.availability,
-                                                cancellation.as_ref(),
-                                            )
+                                        StartupWait {
+                                            permit: &preparation.permit,
+                                            base_revision: preparation.base_revision,
+                                            availability: &preparation.availability,
                                         },
                                     )
                                     .await
@@ -1675,12 +1720,15 @@ impl Kernel {
                 .retired
                 .push(Retirement::new(previous, Some(generation), &mut wakes));
         }
-        scope_state.record(CommitEvent {
-            scope,
-            revision,
-            components,
-            change: ScopeChange::Assembly,
-        });
+        scope_state.record(
+            CommitEvent {
+                scope,
+                revision,
+                components,
+                change: ScopeChange::Assembly,
+            },
+            &mut wakes,
+        );
         scope_state.event_waits.wake_revision(&mut wakes);
         state.events_changed.notify_all();
         drop(state);
@@ -2263,7 +2311,7 @@ async fn drive_startup(
     future: ServiceFuture<'_, StartResult>,
     cancellation: Option<&PreparationAttempt>,
     disposal_failure: &mut Option<String>,
-    check_current: impl Fn() -> Result<(), PrepareError>,
+    startup_wait: StartupWait<'_>,
 ) -> Result<(), StartupFailure> {
     let mut operation = StartupOperation {
         future: Some(future),
@@ -2272,7 +2320,7 @@ async fn drive_startup(
     let wake = cancellation.map(PreparationAttempt::wake_on_cancel);
     let outcome = poll_fn(|cx| {
         let current = wake.as_ref().map_or(Ok(()), |wake| wake.check(cx.waker()));
-        if let Err(cause) = current.and_then(|()| check_current()) {
+        if let Err(cause) = current.and_then(|()| startup_wait.check(cx.waker())) {
             return Poll::Ready(Err(cause));
         }
         let step = run_component(|| {
@@ -2290,6 +2338,7 @@ async fn drive_startup(
     })
     .await;
     drop(wake);
+    drop(startup_wait);
     operation.dispose();
     match outcome {
         Ok(Ok(())) if operation.disposal_failure.is_some() => Err(StartupFailure::Component(
@@ -2302,7 +2351,6 @@ async fn drive_startup(
 
 struct Preparation {
     base_revision: u64,
-    serial: u64,
     availability: AvailabilityBasis,
     resources: Resources,
     task_pool: Arc<TaskPool>,
@@ -2343,6 +2391,7 @@ impl Preparation {
 struct PreparationPermit {
     state: Weak<Mutex<State>>,
     scope: String,
+    serial: u64,
     components: Vec<&'static str>,
 }
 
@@ -2359,18 +2408,77 @@ impl PreparationPermit {
         let state = self.state.upgrade().expect("owning kernel");
         let state = state.lock().expect("kernel state");
         let scope = &state.scopes[&self.scope];
-        scope.check_open(&self.scope)?;
-        if let Some(id) = scope.availability.changed_component(availability) {
-            return Err(PrepareError::AvailabilityChanged(id));
-        }
-        let current = scope.revision();
-        if current != base_revision {
-            return Err(PrepareError::Stale {
-                expected: base_revision,
-                current,
-            });
-        }
+        scope.check_preparation(&self.scope, base_revision, availability)
+    }
+}
+
+struct StartupWaiter {
+    serial: u64,
+    availability: AvailabilityBasis,
+    waker: Waker,
+}
+
+struct StartupWait<'a> {
+    permit: &'a PreparationPermit,
+    base_revision: u64,
+    availability: &'a AvailabilityBasis,
+}
+
+impl StartupWait<'_> {
+    fn check(&self, waker: &Waker) -> Result<(), PrepareError> {
+        let waker = waker.clone();
+        let previous = {
+            let state = self.permit.state.upgrade().expect("owning kernel");
+            let mut state = state.lock().expect("kernel state");
+            let scope = state
+                .scopes
+                .get_mut(&self.permit.scope)
+                .expect("reserved scope");
+            // Check and register together so invalidation cannot miss a
+            // startup that is about to yield with no source of its own wake.
+            scope.check_preparation(&self.permit.scope, self.base_revision, self.availability)?;
+            if let Some(waiter) = scope
+                .startup_waiters
+                .iter_mut()
+                .find(|waiter| waiter.serial == self.permit.serial)
+            {
+                Some(std::mem::replace(&mut waiter.waker, waker))
+            } else {
+                scope.startup_waiters.push(StartupWaiter {
+                    serial: self.permit.serial,
+                    availability: self.availability.clone(),
+                    waker,
+                });
+                None
+            }
+        };
+        let _ = run_component(|| {
+            drop(previous);
+            Ok(())
+        });
         Ok(())
+    }
+}
+
+impl Drop for StartupWait<'_> {
+    fn drop(&mut self) {
+        let state = self.permit.state.upgrade().expect("owning kernel");
+        let waiter = {
+            let mut state = state.lock().expect("kernel state");
+            let scope = state
+                .scopes
+                .get_mut(&self.permit.scope)
+                .expect("reserved scope");
+            scope
+                .startup_waiters
+                .iter()
+                .position(|waiter| waiter.serial == self.permit.serial)
+                .map(|index| scope.startup_waiters.swap_remove(index))
+        };
+        let _ = run_component(|| {
+            drop(waiter);
+            Ok(())
+        });
     }
 }
 

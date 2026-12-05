@@ -4096,13 +4096,11 @@ fn async_native_startup_uses_private_dependencies_and_typed_configuration() {
     fn require_send<T: Send>(value: T) -> T {
         value
     }
+    let wakes = Arc::new(StartupWake::default());
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
     let mut preparing = Box::pin(require_send(kernel.prepare_preview_async(preview, None)));
-    assert!(
-        preparing
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
+    assert!(preparing.as_mut().poll(&mut context).is_pending());
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert!(kernel.service::<Store>("device").is_none());
     assert!(matches!(
@@ -4113,14 +4111,13 @@ fn async_native_startup_uses_private_dependencies_and_typed_configuration() {
         })
     ));
     ready.store(true, Ordering::Relaxed);
-    let Poll::Ready(Ok(prepared)) = preparing
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    else {
+    let Poll::Ready(Ok(prepared)) = preparing.as_mut().poll(&mut context) else {
         panic!("expected all selected factories to be ready");
     };
+    assert_eq!(Arc::strong_count(&wakes), 2);
     assert!(kernel.service::<View>("device").is_none());
     assert_eq!(kernel.commit(prepared), Ok(1));
+    assert_eq!(wakes.count.load(Ordering::Relaxed), 0);
     let reader = kernel.service::<View>("device").unwrap();
     assert_eq!(reader.call(|value, _| *value), Ok(9));
 
@@ -4128,6 +4125,21 @@ fn async_native_startup_uses_private_dependencies_and_typed_configuration() {
     assert_eq!(kernel.commit(retained), Ok(2));
     assert_eq!(reader.call(|value, _| *value), Ok(9));
     assert_eq!(starts.load(Ordering::Relaxed), 1);
+}
+
+#[derive(Default)]
+struct StartupWake {
+    kernel: Weak<Kernel>,
+    count: AtomicUsize,
+}
+
+impl Wake for StartupWake {
+    fn wake(self: Arc<Self>) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            let _ = kernel.status("device");
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[test]
@@ -4144,18 +4156,12 @@ fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
             assert!(!self.panic_on_drop, "readiness future destructor failed");
         }
     }
-    struct WakeCount(AtomicUsize);
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     for (reason, panic_on_drop) in [
         ("cancel", true),
         ("drop", false),
         ("drop", true),
         ("stale", false),
+        ("close", false),
     ] {
         let log = Arc::new(Mutex::new(Vec::new()));
         let lookup = Arc::new(Mutex::new(Weak::<Kernel>::new()));
@@ -4230,7 +4236,10 @@ fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
         let control = PreparationCancellation::new();
         let signal = (reason == "cancel").then_some(&control);
         let mut preparing = Box::pin(kernel.prepare_configured_async("device", &selected, signal));
-        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let wakes = Arc::new(StartupWake {
+            kernel: Arc::downgrade(&kernel),
+            ..StartupWake::default()
+        });
         let waker = Waker::from(wakes.clone());
         let mut context = Context::from_waker(&waker);
         assert!(preparing.as_mut().poll(&mut context).is_pending());
@@ -4249,7 +4258,7 @@ fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
         match reason {
             "cancel" => {
                 assert!(control.cancel());
-                assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+                assert_eq!(wakes.count.load(Ordering::Relaxed), 1);
                 assert!(matches!(
                     preparing.as_mut().poll(&mut context),
                     Poll::Ready(Err(PrepareError::Interrupted { cause, cleanup }))
@@ -4259,12 +4268,27 @@ fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
             }
             "stale" => {
                 assert_eq!(kernel.commit(kernel.prepare("device", &[]).unwrap()), Ok(1));
+                assert_eq!(wakes.count.load(Ordering::Relaxed), 1);
                 assert!(matches!(
                     preparing.as_mut().poll(&mut context),
                     Poll::Ready(Err(PrepareError::Stale {
                         expected: 0,
                         current: 1
                     }))
+                ));
+            }
+            "close" => {
+                assert_eq!(
+                    kernel.close_scope("device"),
+                    ScopeClosure::Draining {
+                        preparations: 1,
+                        retirements: 0
+                    }
+                );
+                assert_eq!(wakes.count.load(Ordering::Relaxed), 1);
+                assert!(matches!(
+                    preparing.as_mut().poll(&mut context),
+                    Poll::Ready(Err(PrepareError::ScopeClosing(scope))) if scope == "device"
                 ));
             }
             _ => {}
@@ -4288,6 +4312,79 @@ fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
             assert!(kernel.exclusive_resource_failure("readiness").is_none());
         }
     }
+}
+
+#[test]
+fn availability_wakes_only_affected_async_startups_even_without_a_revision() {
+    let mut builder = KernelBuilder::new();
+    for id in ["target", "peer", "unrelated"] {
+        builder
+            .register_async(Manifest::new(id), |_| Box::pin(pending()))
+            .unwrap();
+    }
+    let kernel = Arc::new(builder.build());
+    kernel.open_scope("device", ScopeLimits::default()).unwrap();
+    let report = |available| {
+        let registry = kernel.registry("device").unwrap();
+        let observation = kernel.begin_availability_observation(&registry).unwrap();
+        let scope = kernel.report_availability(observation, available).unwrap();
+        assert_eq!(scope.revision, 0);
+    };
+    let target = [ComponentSelection::new("target")];
+    let peer = [ComponentSelection::new("peer")];
+    let mut target = Box::pin(kernel.prepare_configured_async("device", &target, None));
+    let mut peer = Box::pin(kernel.prepare_configured_async("device", &peer, None));
+    let latest = Arc::new(StartupWake {
+        kernel: Arc::downgrade(&kernel),
+        ..StartupWake::default()
+    });
+    let original = Arc::new(StartupWake::default());
+    let unaffected = Arc::new(StartupWake::default());
+    let old_waker = Waker::from(original.clone());
+    let waker = Waker::from(latest.clone());
+    let peer_waker = Waker::from(unaffected.clone());
+    assert!(
+        target
+            .as_mut()
+            .poll(&mut Context::from_waker(&old_waker))
+            .is_pending()
+    );
+    assert!(
+        target
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert_eq!(Arc::strong_count(&original), 2);
+    assert!(
+        peer.as_mut()
+            .poll(&mut Context::from_waker(&peer_waker))
+            .is_pending()
+    );
+
+    // Only the unrelated registration is missing from the first report.
+    report(&["target", "peer"]);
+    report(&["target", "peer"]);
+    assert_eq!(latest.count.load(Ordering::Relaxed), 0);
+    assert_eq!(unaffected.count.load(Ordering::Relaxed), 0);
+    report(&["peer"]);
+    assert_eq!(latest.count.load(Ordering::Relaxed), 1);
+    assert_eq!(original.count.load(Ordering::Relaxed), 0);
+    // Recovery before repoll still invalidates the candidate that saw a loss.
+    report(&["target", "peer"]);
+    assert_eq!(latest.count.load(Ordering::Relaxed), 1);
+    assert_eq!(unaffected.count.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        target.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Ready(Err(PrepareError::AvailabilityChanged("target")))
+    ));
+    assert_eq!(kernel.scope_usage("device").unwrap().preparations, 1);
+
+    drop(peer);
+    assert_eq!(Arc::strong_count(&unaffected), 2);
+    assert_eq!(kernel.scope_usage("device").unwrap().preparations, 0);
+    kernel.close_scope("device");
+    assert_eq!(unaffected.count.load(Ordering::Relaxed), 0);
 }
 
 #[test]

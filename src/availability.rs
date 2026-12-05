@@ -12,11 +12,14 @@ pub(crate) struct Availability {
     last_change: Option<Arc<()>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct AvailabilityBasis {
     // Retain change identities so loss followed by recovery cannot look unchanged.
-    components: Vec<(&'static str, Option<Arc<()>>)>,
+    components: Arc<[ComponentAvailability]>,
     last_change: Option<Arc<()>>,
 }
+
+type ComponentAvailability = (&'static str, Option<Arc<()>>);
 
 impl Availability {
     pub(crate) fn usable(&self) -> Option<&BTreeSet<&'static str>> {
