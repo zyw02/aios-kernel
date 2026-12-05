@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitError, KernelBuilder, Manifest, PrepareError, Service, ServiceId, Suspension,
-    SuspensionReason,
+    CallError, CommitError, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError,
+    ScopeChange, Service, ServiceId, Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -22,6 +22,15 @@ impl Service for View {
         major: 1,
     };
     type Api = usize;
+}
+
+struct Health;
+impl Service for Health {
+    const ID: ServiceId = ServiceId {
+        name: "test.health",
+        major: 1,
+    };
+    type Api = bool;
 }
 
 fn register_store(builder: &mut KernelBuilder, id: &'static str, value: &'static str) {
@@ -265,7 +274,7 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
     let report = kernel
         .reconcile("scope", &configured, &["consumer", "independent", "view"])
         .unwrap();
-    assert_eq!(report.revision, 2);
+    assert_eq!(report.revision, 3);
     assert_eq!(
         report.suspended,
         [
@@ -289,9 +298,9 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
     let unchanged = kernel
         .reconcile("scope", &configured, &["consumer", "independent", "view"])
         .unwrap();
-    assert_eq!(unchanged.revision, 2);
+    assert_eq!(unchanged.revision, 3);
     let restored = kernel.reconcile("scope", &configured, &configured).unwrap();
-    assert_eq!(restored.revision, 3);
+    assert_eq!(restored.revision, 4);
     assert!(restored.suspended.is_empty());
     assert_eq!(
         kernel
@@ -300,6 +309,153 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
             .call(|value, _| *value),
         Ok(17)
     );
+}
+
+#[test]
+fn observed_dependency_loss_revokes_callers_before_a_failing_replacement() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "data");
+    builder
+        .register(Manifest::new("replacement").provides::<Store>(1), |_| {
+            Err("replacement failed".into())
+        })
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(17)),
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let original = ["store", "view", "health"];
+    kernel
+        .commit(kernel.prepare("scope", &original).unwrap())
+        .unwrap();
+    let stale = kernel.prepare("scope", &original).unwrap();
+    let view = kernel.service::<View>("scope").unwrap();
+    let health = kernel.service::<Health>("scope").unwrap();
+    let (_, mut cursor) = kernel.subscribe("scope");
+
+    let (cancelled, check_cancelled) = mpsc::channel();
+    view.call(|_, ctx| {
+        ctx.spawn_task("wait for dependency", move |cancel| {
+            cancelled.send(cancel.wait(Duration::from_secs(5)))?;
+            Ok(())
+        })
+    })
+    .unwrap()
+    .unwrap();
+
+    let replacement = ["replacement", "view", "health"];
+    let result = kernel.reconcile("scope", &replacement, &replacement);
+    assert!(matches!(
+        result,
+        Err(ReconcileError::Prepare(PrepareError::Component {
+            id: "replacement",
+            ..
+        }))
+    ));
+    assert!(kernel.service::<Store>("scope").is_none());
+    assert_eq!(
+        view.call(|value, _| *value),
+        Err(CallError::Withdrawn("view"))
+    );
+    assert_eq!(health.call(|value, _| *value), Ok(true));
+    assert!(
+        check_cancelled
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    );
+    assert_eq!(kernel.status("scope").components, ["health"]);
+    assert_eq!(
+        kernel.commit(stale),
+        Err(CommitError::Stale {
+            expected: 1,
+            current: 2
+        })
+    );
+    assert!(matches!(
+        kernel.prepare("scope", &original),
+        Err(PrepareError::Unavailable("store"))
+    ));
+    let EventBatch::Events(events) = kernel.poll_events(&mut cursor).unwrap() else {
+        panic!("expected withdrawal notification");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].revision, 2);
+    assert_eq!(events[0].components, ["health"]);
+    assert_eq!(
+        events[0].change,
+        ScopeChange::Withdrawal(vec!["store", "view"])
+    );
+}
+
+#[test]
+fn latest_availability_blocks_prepared_components_even_without_an_active_assembly() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "data");
+    let kernel = builder.build();
+    let candidate = kernel.prepare("scope", &["store"]).unwrap();
+    let result = kernel.reconcile("scope", &["unknown"], &[]);
+    assert!(matches!(
+        result,
+        Err(ReconcileError::Prepare(PrepareError::Plan(_)))
+    ));
+    assert_eq!(kernel.status("scope").revision, 0);
+    assert_eq!(
+        kernel.commit(candidate),
+        Err(CommitError::Unavailable("store"))
+    );
+    kernel.reconcile("scope", &[], &["store"]).unwrap();
+    kernel
+        .commit(kernel.prepare("scope", &["store"]).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn reported_loss_also_blocks_fresh_dependency_calls_from_a_draining_assembly() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "old", "old");
+    register_store(&mut builder, "new", "new");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(17)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["old", "view"]).unwrap())
+        .unwrap();
+    let view = kernel.service::<View>("scope").unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        view.call(|_, ctx| {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            ctx.with_dependency::<Store, _>(|value, _| value.clone())
+        })
+        .unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let new = ["new", "view"];
+    kernel
+        .commit(kernel.prepare("scope", &new).unwrap())
+        .unwrap();
+    assert_eq!(kernel.reconcile("scope", &new, &new).unwrap().revision, 2);
+    resume.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(CallError::Withdrawn("old")));
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
 }
 
 #[test]

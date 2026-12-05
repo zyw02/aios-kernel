@@ -24,6 +24,10 @@ impl Binding {
             .iter()
             .any(|export| export.matches::<S>())
     }
+
+    pub(crate) fn component(&self) -> &'static str {
+        self.owner.id
+    }
 }
 
 pub(crate) struct Started {
@@ -134,6 +138,7 @@ impl CallContext<'_> {
 /// for each call, and the handle cannot keep a retired assembly alive.
 pub struct ServiceHandle<S> {
     pub(crate) generation: Weak<Generation>,
+    pub(crate) component: &'static str,
     pub(crate) marker: std::marker::PhantomData<fn() -> S>,
 }
 
@@ -158,7 +163,7 @@ impl<S: Service> ServiceHandle<S> {
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
         let generation = self.generation.upgrade().ok_or(CallError::Retired)?;
-        let _admission = generation.admit()?;
+        let _admission = generation.admit(self.component)?;
         invoke::<S, R>(&generation.bindings, Some(&generation), run)
     }
 }
@@ -174,6 +179,9 @@ fn invoke<S: Service, R>(
         .ok_or(CallError::Unavailable(S::ID))?;
     if !binding.matches::<S>() {
         return Err(CallError::InterfaceMismatch(S::ID));
+    }
+    if let Some(generation) = generation {
+        generation.provider_available(binding.component())?;
     }
     let api = binding
         .service
@@ -192,6 +200,7 @@ fn invoke<S: Service, R>(
 #[derive(Debug, Eq, PartialEq)]
 pub enum CallError {
     Retired,
+    Withdrawn(&'static str),
     Unavailable(ServiceId),
     InterfaceMismatch(ServiceId),
     UndeclaredDependency {
@@ -207,6 +216,7 @@ impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Retired => f.write_str("the assembly is retired"),
+            Self::Withdrawn(component) => write!(f, "component {component} was withdrawn"),
             Self::Unavailable(service) => write!(f, "service {service} is unavailable"),
             Self::InterfaceMismatch(service) => write!(f, "different Rust contract for {service}"),
             Self::UndeclaredDependency { component, service } => {

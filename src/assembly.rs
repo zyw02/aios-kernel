@@ -200,11 +200,23 @@ impl Plan {
         &self.ordered
     }
 
-    pub(crate) fn resolve_available(mut self, available: &[&str]) -> (Self, Vec<Suspension>) {
-        let available: BTreeSet<_> = available.iter().copied().collect();
+    pub(crate) fn resolve_available(
+        mut self,
+        available: &BTreeSet<&str>,
+    ) -> (Self, Vec<Suspension>) {
+        let suspended = self.suspensions(available);
+        let blocked: BTreeSet<_> = suspended.iter().map(|item| item.component).collect();
+        self.ordered
+            .retain(|component| !blocked.contains(component));
+        self.dependencies
+            .retain(|component, _| !blocked.contains(component));
+        (self, suspended)
+    }
+
+    pub(crate) fn suspensions(&self, available: &BTreeSet<&str>) -> Vec<Suspension> {
         let mut eligible = BTreeSet::new();
         let mut suspended = Vec::new();
-        self.ordered.retain(|&component| {
+        for &component in &self.ordered {
             let reason = if !available.contains(component) {
                 SuspensionReason::Unavailable
             } else if let Some(&dependency) = self.dependencies[component]
@@ -214,14 +226,11 @@ impl Plan {
                 SuspensionReason::WaitingFor(dependency)
             } else {
                 eligible.insert(component);
-                return true;
+                continue;
             };
             suspended.push(Suspension { component, reason });
-            false
-        });
-        self.dependencies
-            .retain(|component, _| eligible.contains(component));
-        (self, suspended)
+        }
+        suspended
     }
 }
 

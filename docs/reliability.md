@@ -16,12 +16,13 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K01 | 选中的服务版本或类型错误，消费者启动后调用错误实现 | 运行任何组件前校验接口身份、版本、唯一提供者与依赖图 | `tests/assembly.rs` 的缺失、版本冲突、接口碰撞和环检测 |
 | K02 | 候选组件启动失败，部分新服务对外可见或旧组合中断 | 候选服务保持私有，失败后逆序清理登记资源，旧配置保持有效 | `failed_candidate_disposes_owned_effects_and_preserves_active_assembly` |
 | K03 | 过期候选覆盖已提交配置 | 提交消耗准备结果，校验内核身份和基准修订 | TLA+ `CurrentBaseOnly`，Rust 并发边界用例和提交二次使用的编译失败检查 |
-| K04 | 组件撤下后，旧句柄继续启动调用，或者在途调用失去原有依赖 | 停止接纳新工作，已经接纳的调用持有原修订对应的依赖 | TLA+ `AdmissionUsesCurrent`，Rust 跨切换调用测试及服务借用逃逸的编译失败检查 |
+| K04 | 组件撤下后，旧句柄继续启动调用，或者正常切换导致在途调用失去原有依赖 | 停止接纳新工作，已经接纳的调用持有原修订对应的依赖。宿主报告故障后的调用准入另见 K09 | TLA+ `AdmissionUsesCurrent`，Rust 跨切换调用测试及服务借用逃逸的编译失败检查 |
 | K05 | 下线时仍有任务使用资源，或任务卡住而底座误报清理完成 | 发出协作取消信号，排空完成前保留资源，超时后列出未结束的任务和调用 | TLA+ `NoReapWhileBusy`，Rust 协作取消及任务上限测试 |
 | K06 | 订阅者积压或漏收状态变化，继续按过期状态行动 | 提交和事件写入同一状态临界区。历史溢出后返回最新状态 | TLA+ `NoticesFollowCommit`，`tests/events.rs` 的排序、隔离和快照恢复用例 |
 | K07 | 清理回调失败，中断同一组件的其他清理 | 逐项记录清理失败，继续执行剩余回调 | `cleanup_failure_does_not_skip_remaining_callbacks` |
 | K08 | 应用错过回收，或连续切换使多个退役修订积压，耗尽资源 | 每个作用域有单独的退役预算。超额时保留现行配置，回收后允许重试 | TLA+ `RetirementIsBounded`，`retirement_backlog_blocks_only_changes_in_the_affected_scope`。目标设备资源测量待验收 |
-| K09 | 在线可用集合变化时，全量重建了无关组件，或者重建失败推迟已宣布失效的能力撤回 | 保留不受影响的实例，依赖失效独立撤回，恢复时重新入图 | 依赖失效和恢复已有测试。实例保留及失效优先策略待实现 |
+| K09 | 宿主已报告故障，替代组件启动失败或旧候选提交，使失效能力继续接收请求 | 独立撤回故障分支并通知任务取消。每次提交校验最新可用性。恢复后重新装配 | `observed_dependency_loss_revokes_callers_before_a_failing_replacement`、`latest_availability_blocks_prepared_components_even_without_an_active_assembly` 及在途依赖和恢复用例 |
+| K10 | 成功变更仍重建无关组件，导致内部状态丢失或资源占用增加 | 复用依赖绑定保持不变的实例 | 设计和验收待完成 |
 
 ## 形式化检查及范围
 

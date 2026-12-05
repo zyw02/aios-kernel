@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use aios_kernel::{CommitEvent, EventBatch, KernelBuilder, Manifest, ScopeStatus};
+use aios_kernel::{CommitEvent, EventBatch, KernelBuilder, Manifest, ScopeChange, ScopeStatus};
 
 #[test]
 fn notifications_follow_commit_order_and_exclude_prepared_candidates() {
@@ -29,12 +29,14 @@ fn notifications_follow_commit_order_and_exclude_prepared_candidates() {
             CommitEvent {
                 scope: "main".into(),
                 revision: 1,
-                components: vec!["component"]
+                components: vec!["component"],
+                change: ScopeChange::Assembly,
             },
             CommitEvent {
                 scope: "main".into(),
                 revision: 2,
-                components: vec![]
+                components: vec![],
+                change: ScopeChange::Assembly,
             },
         ])
     );
@@ -69,7 +71,8 @@ fn a_slow_subscriber_recovers_from_the_latest_committed_snapshot() {
         EventBatch::Events(vec![CommitEvent {
             scope: "main".into(),
             revision: 3,
-            components: vec![]
+            components: vec![],
+            change: ScopeChange::Assembly,
         },])
     );
 }

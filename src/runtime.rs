@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use crate::service::{Bindings, Started};
 use crate::{
     AssemblyError, CallContext, CallError, Catalog, CommitEvent, EventBatch, EventCursor,
-    EventError, Manifest, Plan, Service, ServiceHandle, StartContext, StartResult, Suspension,
+    EventError, Manifest, Plan, ScopeChange, Service, ServiceHandle, StartContext, StartResult,
+    Suspension,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -86,23 +87,95 @@ struct State {
     active: BTreeMap<String, Arc<Generation>>,
     retired: Vec<Arc<Generation>>,
     events: BTreeMap<String, VecDeque<CommitEvent>>,
+    availability: BTreeMap<String, BTreeSet<&'static str>>,
 }
 
 impl State {
     fn revision(&self, scope: &str) -> u64 {
-        self.active
+        self.events
             .get(scope)
-            .map_or(0, |generation| generation.revision)
+            .and_then(VecDeque::back)
+            .map_or(0, |event| event.revision)
     }
 
     fn status(&self, scope: &str) -> ScopeStatus {
         let components = self.active.get(scope).map_or_else(Vec::new, |generation| {
-            generation.plan.startup_order().to_vec()
+            let activity = generation.gate.state.lock().expect("call gate");
+            generation
+                .plan
+                .startup_order()
+                .iter()
+                .copied()
+                .filter(|component| !activity.withdrawn.contains(component))
+                .collect()
         });
         ScopeStatus {
             revision: self.revision(scope),
             components,
         }
+    }
+
+    fn record(&mut self, event: CommitEvent, capacity: usize) {
+        let journal = self.events.entry(event.scope.clone()).or_default();
+        if journal.len() == capacity {
+            journal.pop_front();
+        }
+        journal.push_back(event);
+    }
+
+    fn unavailable(&self, scope: &str, plan: &Plan) -> Option<&'static str> {
+        let available = self.availability.get(scope)?;
+        plan.startup_order()
+            .iter()
+            .copied()
+            .find(|id| !available.contains(id))
+    }
+
+    fn observe(
+        &mut self,
+        scope: &str,
+        available: BTreeSet<&'static str>,
+        capacity: usize,
+    ) -> Result<(), PrepareError> {
+        let withdrawn = if let Some(generation) = self.active.get(scope) {
+            let mut activity = generation.gate.state.lock().expect("call gate");
+            let withdrawn = generation.new_withdrawals(&available, &activity);
+            if !withdrawn.is_empty() {
+                self.revision(scope)
+                    .checked_add(1)
+                    .ok_or(PrepareError::RevisionExhausted)?;
+                activity.withdrawn.extend(withdrawn.iter().copied());
+                generation.gate.idle.notify_all();
+            }
+            withdrawn
+        } else {
+            Vec::new()
+        };
+        for generation in self
+            .retired
+            .iter()
+            .filter(|generation| generation.scope == scope)
+        {
+            let mut activity = generation.gate.state.lock().expect("call gate");
+            let withdrawn = generation.new_withdrawals(&available, &activity);
+            activity.withdrawn.extend(withdrawn);
+        }
+        self.availability.insert(scope.to_owned(), available);
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
+        let revision = self.revision(scope) + 1;
+        let components = self.status(scope).components;
+        self.record(
+            CommitEvent {
+                scope: scope.to_owned(),
+                revision,
+                components,
+                change: ScopeChange::Withdrawal(withdrawn),
+            },
+            capacity,
+        );
+        Ok(())
     }
 }
 
@@ -115,31 +188,60 @@ impl Kernel {
     /// active assembly alone. Start callbacks and cleanup run outside state locks.
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
         let plan = self.plan(selected).map_err(PrepareError::Plan)?;
-        let base_revision = self.state.lock().expect("kernel state").revision(scope);
+        let base_revision = {
+            let state = self.state.lock().expect("kernel state");
+            if let Some(id) = state.unavailable(scope, &plan) {
+                return Err(PrepareError::Unavailable(id));
+            }
+            state.revision(scope)
+        };
         self.prepare_plan(scope, plan, base_revision)
     }
 
     /// Apply the transitive subset of a valid configuration that can currently run.
-    /// The caller supplies availability changes for the configured components.
+    /// `available` is the complete set of component IDs currently usable in this
+    /// scope. The latest report also constrains manual preparations and commits.
+    /// Withdrawals take effect before preparing replacements, including when the
+    /// new configuration is invalid or preparation fails.
     pub fn reconcile(
         &self,
         scope: &str,
         configured: &[&str],
         available: &[&str],
     ) -> Result<ReconcileReport, ReconcileError> {
-        let configured = self
+        let available: BTreeSet<_> = available
+            .iter()
+            .filter_map(|id| self.catalog.manifest(id).map(|manifest| manifest.id))
+            .collect();
+        let target = self
             .plan(configured)
-            .map_err(|error| ReconcileError::Prepare(PrepareError::Plan(error)))?;
-        let (target, suspended) = configured.resolve_available(available);
-        let current = self.status(scope);
-        if current.components == target.startup_order() {
+            .map(|plan| plan.resolve_available(&available));
+        let (target, suspended, revision, unchanged) = {
+            let mut state = self.state.lock().expect("kernel state");
+            state
+                .observe(scope, available, self.event_capacity)
+                .map_err(ReconcileError::Prepare)?;
+            let (target, suspended) =
+                target.map_err(|error| ReconcileError::Prepare(PrepareError::Plan(error)))?;
+            let unchanged =
+                state
+                    .active
+                    .get(scope)
+                    .map_or(target.startup_order().is_empty(), |current| {
+                        let activity = current.gate.state.lock().expect("call gate");
+                        activity.withdrawn.is_empty()
+                            && current.plan.startup_order() == target.startup_order()
+                    });
+            (target, suspended, state.revision(scope), unchanged)
+        };
+        if unchanged {
             return Ok(ReconcileReport {
-                revision: current.revision,
+                revision,
                 suspended,
             });
         }
         let prepared = self
-            .prepare_plan(scope, target, current.revision)
+            .prepare_plan(scope, target, revision)
             .map_err(ReconcileError::Prepare)?;
         let revision = self.commit(prepared).map_err(ReconcileError::Commit)?;
         Ok(ReconcileReport {
@@ -239,6 +341,9 @@ impl Kernel {
                 current,
             });
         }
+        if let Some(id) = state.unavailable(&generation.scope, &generation.plan) {
+            return Err(CommitError::Unavailable(id));
+        }
         if let Some(previous) = state.active.get(&generation.scope) {
             let pending = state
                 .retired
@@ -259,15 +364,15 @@ impl Kernel {
         if let Some(previous) = state.active.insert(generation.scope.clone(), generation) {
             state.retired.push(previous);
         }
-        let journal = state.events.entry(scope.clone()).or_default();
-        if journal.len() == self.event_capacity {
-            journal.pop_front();
-        }
-        journal.push_back(CommitEvent {
-            scope,
-            revision,
-            components,
-        });
+        state.record(
+            CommitEvent {
+                scope,
+                revision,
+                components,
+                change: ScopeChange::Assembly,
+            },
+            self.event_capacity,
+        );
         Ok(revision)
     }
 
@@ -322,9 +427,13 @@ impl Kernel {
         let state = self.state.lock().expect("kernel state");
         let generation = state.active.get(scope)?;
         let binding = generation.bindings.get(&S::ID)?.upgrade()?;
-        binding.matches::<S>().then(|| ServiceHandle {
-            generation: Arc::downgrade(generation),
-            marker: std::marker::PhantomData,
+        let component = binding.component();
+        (binding.matches::<S>() && generation.provider_available(component).is_ok()).then(|| {
+            ServiceHandle {
+                generation: Arc::downgrade(generation),
+                component,
+                marker: std::marker::PhantomData,
+            }
         })
     }
 
@@ -406,8 +515,29 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
-    pub(crate) fn admit(&self) -> Result<Admission<'_>, CallError> {
-        self.gate.admit()
+    fn new_withdrawals(
+        &self,
+        available: &BTreeSet<&str>,
+        activity: &Activity,
+    ) -> Vec<&'static str> {
+        self.plan
+            .suspensions(available)
+            .into_iter()
+            .map(|item| item.component)
+            .filter(|component| !activity.withdrawn.contains(component))
+            .collect()
+    }
+
+    pub(crate) fn admit(&self, component: &'static str) -> Result<Admission<'_>, CallError> {
+        self.gate.admit(component)
+    }
+
+    pub(crate) fn provider_available(&self, component: &'static str) -> Result<(), CallError> {
+        self.gate
+            .state
+            .lock()
+            .expect("call gate")
+            .provider_available(component)
     }
 
     pub(crate) fn spawn_task(
@@ -421,6 +551,7 @@ impl Generation {
             if state.closed {
                 return Err(CallError::Retired);
             }
+            state.provider_available(component)?;
             if state.tasks.len() == self.gate.task_limit {
                 return Err(CallError::TaskLimit(self.gate.task_limit));
             }
@@ -442,6 +573,7 @@ impl Generation {
         let lease = TaskLease {
             generation: self.clone(),
             id,
+            component,
             failure: None,
         };
         std::thread::Builder::new()
@@ -526,6 +658,7 @@ struct Gate {
 struct Activity {
     closed: bool,
     calls: usize,
+    withdrawn: BTreeSet<&'static str>,
     next_task: u64,
     tasks: BTreeMap<u64, TaskInfo>,
     task_failures: VecDeque<TaskFailure>,
@@ -535,6 +668,17 @@ struct Activity {
 impl Activity {
     fn busy(&self) -> bool {
         self.calls != 0 || !self.tasks.is_empty()
+    }
+
+    fn provider_available(&self, component: &'static str) -> Result<(), CallError> {
+        if self.withdrawn.contains(component) {
+            return Err(CallError::Withdrawn(component));
+        }
+        Ok(())
+    }
+
+    fn task_cancelled(&self, component: &'static str) -> bool {
+        self.closed || self.withdrawn.contains(component)
     }
 }
 
@@ -547,11 +691,12 @@ impl Gate {
         }
     }
 
-    fn admit(&self) -> Result<Admission<'_>, CallError> {
+    fn admit(&self, component: &'static str) -> Result<Admission<'_>, CallError> {
         let mut state = self.state.lock().expect("call gate");
         if state.closed {
             return Err(CallError::Retired);
         }
+        state.provider_available(component)?;
         state.calls += 1;
         Ok(Admission(self))
     }
@@ -594,12 +739,19 @@ impl Drop for Admission<'_> {
 struct TaskLease {
     generation: Arc<Generation>,
     id: u64,
+    component: &'static str,
     failure: Option<String>,
 }
 
 impl TaskLease {
     fn run(mut self, task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult) {
-        self.failure = run_component(|| task(TaskCancellation(&self.generation.gate))).err();
+        self.failure = run_component(|| {
+            task(TaskCancellation {
+                gate: &self.generation.gate,
+                component: self.component,
+            })
+        })
+        .err();
     }
 }
 
@@ -621,23 +773,30 @@ impl Drop for TaskLease {
     }
 }
 
-/// A signal for cooperative cancellation when the owning assembly retires.
-pub struct TaskCancellation<'a>(&'a Gate);
+/// A signal for cooperative cancellation when the owner is withdrawn or its assembly retires.
+pub struct TaskCancellation<'a> {
+    gate: &'a Gate,
+    component: &'static str,
+}
 
 impl TaskCancellation<'_> {
     pub fn is_cancelled(&self) -> bool {
-        self.0.state.lock().expect("call gate").closed
+        self.gate
+            .state
+            .lock()
+            .expect("call gate")
+            .task_cancelled(self.component)
     }
 
     /// Return whether cancellation was requested before the waiting budget expired.
     pub fn wait(&self, budget: Duration) -> bool {
-        let state = self.0.state.lock().expect("call gate");
+        let state = self.gate.state.lock().expect("call gate");
         let (state, _) = self
-            .0
+            .gate
             .idle
-            .wait_timeout_while(state, budget, |state| !state.closed)
+            .wait_timeout_while(state, budget, |state| !state.task_cancelled(self.component))
             .expect("call gate");
-        state.closed
+        state.task_cancelled(self.component)
     }
 }
 
@@ -693,6 +852,7 @@ pub struct PendingRetirement {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrepareError {
     Plan(AssemblyError),
+    Unavailable(&'static str),
     Component {
         id: &'static str,
         reason: String,
@@ -705,6 +865,7 @@ impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Plan(error) => error.fmt(f),
+            Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
             Self::Component {
                 id,
                 reason,
@@ -734,6 +895,7 @@ impl Error for PrepareError {
 pub enum CommitError {
     ForeignKernel,
     Stale { expected: u64, current: u64 },
+    Unavailable(&'static str),
     RetirementBacklog { pending: usize, limit: usize },
 }
 
@@ -745,6 +907,7 @@ impl fmt::Display for CommitError {
                 f,
                 "expected revision {expected}, but the active revision is {current}"
             ),
+            Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
             Self::RetirementBacklog { pending, limit } => write!(
                 f,
                 "scope has {pending} retired assemblies waiting for cleanup (limit {limit})"

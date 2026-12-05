@@ -10,6 +10,13 @@ pub struct CommitEvent {
     pub scope: String,
     pub revision: u64,
     pub components: Vec<&'static str>,
+    pub change: ScopeChange,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScopeChange {
+    Assembly,
+    Withdrawal(Vec<&'static str>),
 }
 
 /// A non-blocking subscription to one scope's committed changes.
