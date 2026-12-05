@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::resource::Resources;
 use crate::runtime::run_component;
-use crate::{CallError, StartResult, TaskFailure, TaskInfo};
+use crate::{CallError, Plan, StartResult, TaskFailure, TaskInfo};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct InstanceId {
     pub(crate) component: &'static str,
     pub(crate) revision: u64,
+    preparation: u64,
 }
 
 pub(crate) struct TaskOwner {
@@ -19,11 +21,12 @@ pub(crate) struct TaskOwner {
 }
 
 impl TaskOwner {
-    pub(crate) fn new(component: &'static str, revision: u64) -> Self {
+    pub(crate) fn new(component: &'static str, revision: u64, preparation: u64) -> Self {
         Self {
             id: InstanceId {
                 component,
                 revision,
+                preparation,
             },
             cancelled: AtomicBool::new(false),
         }
@@ -142,6 +145,71 @@ impl TaskPool {
     }
 }
 
+type Task = Box<dyn for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send>;
+
+/// Private tasks reserve capacity during startup and wait for publication.
+#[derive(Default)]
+pub(crate) struct PendingTasks {
+    queued: Vec<(Task, TaskTicket)>,
+    published: Arc<OnceLock<bool>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl PendingTasks {
+    pub(crate) fn add(
+        &mut self,
+        pool: &Arc<TaskPool>,
+        owner: &Arc<TaskOwner>,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        let ticket = pool.add(owner, name)?;
+        self.queued.push((Box::new(task), ticket));
+        Ok(())
+    }
+
+    pub(crate) fn park(
+        &mut self,
+        resources: &Resources,
+        plan: &Plan,
+    ) -> Result<(), (&'static str, CallError)> {
+        for (task, ticket) in std::mem::take(&mut self.queued) {
+            let id = ticket.owner.id.component;
+            let lease = TaskLease {
+                task,
+                _resources: resources.pin(plan, id),
+                ticket,
+            };
+            let published = self.published.clone();
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    if *published.wait() && !lease.ticket.cancellation().is_cancelled() {
+                        lease.run();
+                    }
+                })
+                .map_err(|error| (id, CallError::TaskStart(error.to_string())))?;
+            self.workers.push(worker);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&mut self) {
+        self.published.set(true).expect("private task decision");
+        self.workers.clear();
+    }
+}
+
+impl Drop for PendingTasks {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            self.published.set(false).expect("private task decision");
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
 pub(crate) struct TaskTicket {
     id: u64,
     pool: Arc<TaskPool>,
@@ -163,26 +231,28 @@ impl TaskTicket {
         task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
         let lease = TaskLease {
+            task,
             _resources: resources,
             ticket: self,
         };
         std::thread::Builder::new()
-            .spawn(move || lease.run(task))
+            .spawn(move || lease.run())
             .map_err(|error| CallError::TaskStart(error.to_string()))?;
         Ok(())
     }
 }
 
-struct TaskLease {
-    // Release service ownership before removing the task from the registry,
-    // including when thread creation fails and the closure is dropped.
+struct TaskLease<F> {
+    // Keep the task reservation and its dependencies through callback disposal,
+    // including when thread creation fails or a private assembly is discarded.
+    task: F,
     _resources: Resources,
     ticket: TaskTicket,
 }
 
-impl TaskLease {
-    fn run(mut self, task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult) {
-        self.ticket.failure = run_component(|| task(self.ticket.cancellation())).err();
+impl<F: for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult> TaskLease<F> {
+    fn run(mut self) {
+        self.ticket.failure = run_component(|| (self.task)(self.ticket.cancellation())).err();
     }
 }
 

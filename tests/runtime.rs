@@ -1824,6 +1824,97 @@ fn reported_loss_also_blocks_fresh_dependency_calls_from_a_draining_assembly() {
 }
 
 #[test]
+fn parallel_candidates_share_task_budget_without_sharing_ownership() {
+    let (entered, observed) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let mut builder = KernelBuilder::new();
+    builder.task_limit(NonZeroUsize::new(2).unwrap());
+    builder
+        .register_configured(Manifest::new("worker"), move |ctx, origin: &u8| {
+            let id = *origin;
+            let entered = entered.clone();
+            ctx.spawn_on_activation("worker", move |cancel| {
+                entered.send(id)?;
+                if cancel.wait(timeout) {
+                    Ok(())
+                } else {
+                    Err("shutdown never reached the worker".into())
+                }
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let prepare =
+        |id| kernel.prepare_configured("scope", &[ComponentSelection::configured("worker", id)]);
+    let stale = prepare(1u8).unwrap();
+    let winner = prepare(2u8).unwrap();
+    assert!(matches!(
+        prepare(3u8),
+        Err(PrepareError::Component { id: "worker", reason, .. })
+            if reason == CallError::TaskLimit(2).to_string()
+    ));
+    assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    assert_eq!(kernel.commit(winner), Ok(1));
+    assert_eq!(observed.recv_timeout(timeout).unwrap(), 2);
+    assert_eq!(kernel.commit(kernel.prepare("scope", &[]).unwrap()), Ok(2));
+    let report = kernel.collect_retired(timeout);
+    assert_eq!(report.pending, 0);
+    assert!(report.cleaned[0].task_failures.is_empty());
+
+    assert_eq!(
+        kernel.commit(stale),
+        Err(CommitError::Stale {
+            expected: 0,
+            current: 2
+        })
+    );
+    let discarded = prepare(3u8).unwrap();
+    let retry = prepare(4u8).unwrap();
+    drop(discarded);
+    drop(retry);
+    assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn startup_failure_returns_already_reserved_tasks_to_the_scope() {
+    let (entered, observed) = mpsc::channel();
+    let mut builder = KernelBuilder::new();
+    builder.task_limit(NonZeroUsize::MIN);
+    builder
+        .register(Manifest::new("a-worker"), move |ctx| {
+            let entered = entered.clone();
+            ctx.spawn_on_activation("worker", move |_| {
+                entered.send(())?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    builder
+        .register(Manifest::new("z-worker"), |ctx| {
+            ctx.spawn_on_activation("worker", |_| Ok(()))?;
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(kernel.commit(kernel.prepare("scope", &[]).unwrap()), Ok(1));
+    assert!(matches!(
+        kernel.prepare("scope", &["a-worker", "z-worker"]),
+        Err(PrepareError::Component { id: "z-worker", reason, .. })
+            if reason == CallError::TaskLimit(1).to_string()
+    ));
+    assert_eq!(kernel.status("scope").revision, 1);
+    assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["a-worker"]).unwrap()),
+        Ok(2)
+    );
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
 fn retirement_signals_background_tasks_and_keeps_cleanup_pending_until_they_finish() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let observed = log.clone();

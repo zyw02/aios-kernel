@@ -44,7 +44,7 @@ impl Service for Reader {
     type Api = ComponentEvents;
 }
 
-fn register_topics(builder: &mut KernelBuilder) {
+fn register_writer(builder: &mut KernelBuilder) {
     builder
         .register(
             Manifest::new("writer")
@@ -61,6 +61,10 @@ fn register_topics(builder: &mut KernelBuilder) {
             },
         )
         .unwrap();
+}
+
+fn register_topics(builder: &mut KernelBuilder) {
+    register_writer(builder);
     builder
         .register(
             Manifest::new("reader")
@@ -258,36 +262,42 @@ fn native_topics_preserve_scope_and_instance_authority_across_commits() {
 }
 
 #[test]
-fn a_managed_subscriber_can_wait_for_messages_and_wakes_when_withdrawn() {
+fn an_activation_subscriber_receives_messages_and_wakes_when_withdrawn() {
     let mut builder = KernelBuilder::new();
-    register_topics(&mut builder);
+    register_writer(&mut builder);
     builder
         .register(Manifest::new("broken"), |_| Err("cannot start".into()))
-        .unwrap();
-    let kernel = builder.build();
-    kernel
-        .commit(kernel.prepare("main", &["writer", "reader"]).unwrap())
         .unwrap();
     let (started, ready) = mpsc::channel();
     let (received, observation) = mpsc::channel();
     let (ended, terminal) = mpsc::channel();
     let test_budget = Duration::from_secs(5);
     let wait_budget = Duration::from_secs(30);
-    kernel
-        .service::<Reader>("main")
-        .unwrap()
-        .call(|events, ctx| {
-            let mut stream = events.subscribe::<Update>().unwrap();
-            ctx.spawn_task("subscriber", move |_| {
-                started.send(())?;
-                let first = stream.wait(wait_budget)?;
-                received.send(*first.messages[0].payload)?;
-                ended.send(stream.wait(wait_budget).err())?;
-                Ok(())
-            })
-        })
-        .unwrap()
+    builder
+        .register(
+            Manifest::new("reader")
+                .observes::<Update>()
+                .observes_lifecycle()
+                .provides::<Reader>(0),
+            move |ctx| {
+                let events = ctx.events();
+                let mut stream = events.subscribe::<Update>()?;
+                let (started, received, ended) = (started.clone(), received.clone(), ended.clone());
+                ctx.spawn_on_activation("subscriber", move |_| {
+                    started.send(())?;
+                    let first = stream.wait(wait_budget)?;
+                    received.send(*first.messages[0].payload)?;
+                    ended.send(stream.wait(wait_budget).err())?;
+                    Ok(())
+                })?;
+                ctx.publish::<Reader>(Box::new(events))
+            },
+        )
         .unwrap();
+    let kernel = builder.build();
+    let candidate = kernel.prepare("main", &["writer", "reader"]).unwrap();
+    assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+    kernel.commit(candidate).unwrap();
     ready.recv_timeout(test_budget).unwrap();
     let writer = events::<Writer>(&kernel, "main");
     writer.publish::<Update>(13).unwrap();

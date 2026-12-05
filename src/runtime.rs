@@ -14,7 +14,7 @@ use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
-use crate::task::{InstanceId, TaskOwner, TaskPool};
+use crate::task::{InstanceId, PendingTasks, TaskOwner, TaskPool};
 use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
@@ -125,7 +125,7 @@ impl KernelBuilder {
         self
     }
 
-    /// Maximum number of live background tasks per scope. Defaults to 64.
+    /// Maximum number of reserved and running tasks per scope. Defaults to 64.
     pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.task_limit = Some(limit);
         self
@@ -161,13 +161,13 @@ impl KernelBuilder {
             identity: Arc::new(()),
             exclusive: ExclusiveResources::default(),
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
-            task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
             scope_limit: self.scope_limit.map_or(256, NonZeroUsize::get),
             preparation_limit: self.preparation_limit.map_or(32, NonZeroUsize::get),
             scope_preparation_limit: self.scope_preparation_limit.map_or(4, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
                 message_capacity: self.message_capacity.map_or(32, NonZeroUsize::get),
+                task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
                 call_quota: self.kernel_call_limit.map(CallQuota::new),
                 scope_call_limit: self.scope_call_limit,
                 scopes: BTreeMap::new(),
@@ -184,7 +184,6 @@ pub struct Kernel {
     identity: Arc<()>,
     exclusive: ExclusiveResources,
     event_capacity: usize,
-    task_limit: usize,
     retirement_limit: usize,
     scope_limit: usize,
     preparation_limit: usize,
@@ -195,6 +194,7 @@ pub struct Kernel {
 pub(crate) struct State {
     scopes: BTreeMap<String, Scope>,
     message_capacity: usize,
+    task_limit: usize,
     call_quota: Option<Arc<CallQuota>>,
     scope_call_limit: Option<NonZeroUsize>,
     preparing: usize,
@@ -206,9 +206,11 @@ impl State {
         let full = self.scopes.len() == limit;
         let scope = match self.scopes.entry(name.to_owned()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) if !full => {
-                entry.insert(Scope::new(self.message_capacity, self.scope_call_limit))
-            }
+            std::collections::btree_map::Entry::Vacant(entry) if !full => entry.insert(Scope::new(
+                self.message_capacity,
+                self.scope_call_limit,
+                self.task_limit,
+            )),
             std::collections::btree_map::Entry::Vacant(_) => {
                 return Err(PrepareError::ScopeLimit(limit));
             }
@@ -270,13 +272,15 @@ pub(crate) struct Scope {
     observations_issued: u64,
     observations_applied: u64,
     preparing: usize,
+    preparations_issued: u64,
     preparing_components: BTreeMap<&'static str, usize>,
+    task_pool: Arc<TaskPool>,
     call_quota: Option<Arc<CallQuota>>,
     pub(crate) messages: Messages,
 }
 
 impl Scope {
-    fn new(message_capacity: usize, call_limit: Option<NonZeroUsize>) -> Self {
+    fn new(message_capacity: usize, call_limit: Option<NonZeroUsize>, task_limit: usize) -> Self {
         Self {
             identity: Arc::new(()),
             phase: ScopePhase::Open,
@@ -287,7 +291,9 @@ impl Scope {
             observations_issued: 0,
             observations_applied: 0,
             preparing: 0,
+            preparations_issued: 0,
             preparing_components: BTreeMap::new(),
+            task_pool: Arc::new(TaskPool::new(task_limit)),
             call_quota: call_limit.map(CallQuota::new),
             messages: Messages::new(message_capacity),
         }
@@ -340,14 +346,13 @@ impl Scope {
         &self,
         selection: &ResolvedSelection,
         availability: AvailabilityBasis,
-        task_limit: usize,
         permit: PreparationPermit,
     ) -> Preparation {
         let mut resources = Resources::new(
             selection.plan.startup_order().to_vec(),
             selection.plan.routes.clone(),
         );
-        let task_pool = if let Some(previous) = &self.active {
+        if let Some(previous) = &self.active {
             let activity = previous.gate.state.lock().expect("call gate");
             let previous_resources = previous.resources.lock().expect("assembly resources");
             resources.reuse(
@@ -357,15 +362,13 @@ impl Scope {
                 &activity.withdrawn,
                 &selection.configurations,
             );
-            previous.task_pool.clone()
-        } else {
-            Arc::new(TaskPool::new(task_limit))
-        };
+        }
         Preparation {
             base_revision: self.revision(),
+            serial: self.preparations_issued,
             availability,
             resources,
-            task_pool,
+            task_pool: self.task_pool.clone(),
             permit,
         }
     }
@@ -855,6 +858,10 @@ impl Kernel {
             return Err(PrepareError::PreparationLimit(self.preparation_limit));
         }
         let scope = state.scope_or_insert(name, self.scope_limit)?;
+        scope.preparations_issued = scope
+            .preparations_issued
+            .checked_add(1)
+            .ok_or(PrepareError::PreparationExhausted)?;
         scope.preparing += 1;
         let components: Vec<_> = selection.factories.keys().copied().collect();
         for &id in &components {
@@ -867,7 +874,7 @@ impl Kernel {
         };
         let availability = availability
             .unwrap_or_else(|| scope.availability.capture(selection.plan.startup_order()));
-        let preparation = scope.preparation(selection, availability, self.task_limit, permit);
+        let preparation = scope.preparation(selection, availability, permit);
         state.preparing += 1;
         Ok(preparation)
     }
@@ -1024,6 +1031,7 @@ impl Kernel {
             })
             .collect();
         let mut leases = self.exclusive.reserve(&event_scope, &requests)?;
+        let mut tasks = PendingTasks::default();
         for &id in plan.startup_order() {
             if preparation.resources.contains(id) {
                 continue;
@@ -1034,7 +1042,7 @@ impl Kernel {
             let events = ComponentEvents {
                 state: Arc::downgrade(&self.state),
                 scope: event_scope.clone(),
-                owner: Arc::new(TaskOwner::new(id, revision)),
+                owner: Arc::new(TaskOwner::new(id, revision, preparation.serial)),
                 manifest: manifest.clone(),
             };
             let start = &factories[id];
@@ -1050,6 +1058,8 @@ impl Kernel {
                         bindings: &preparation.resources.bindings,
                         component: &mut component,
                         events: &events,
+                        task_pool: &preparation.task_pool,
+                        pending_tasks: &mut tasks,
                     },
                     configuration,
                 )
@@ -1067,6 +1077,7 @@ impl Kernel {
                 .resources
                 .start(component, events.owner, configuration, lease);
             if let Err(reason) = result {
+                drop(tasks);
                 return Err(PrepareError::Component {
                     id,
                     reason,
@@ -1076,17 +1087,28 @@ impl Kernel {
         }
 
         preparation.check_current()?;
+        if let Err((id, error)) = tasks.park(&preparation.resources, &plan) {
+            drop(tasks);
+            return Err(PrepareError::Component {
+                id,
+                reason: error.to_string(),
+                cleanup: preparation.resources.finish(),
+            });
+        }
+        preparation.check_current()?;
         let Preparation {
             base_revision,
             availability,
             resources,
             task_pool,
             permit,
+            ..
         } = preparation;
         Ok(Prepared {
             owner: Arc::downgrade(&self.identity),
             base_revision,
             availability,
+            tasks,
             generation: Arc::new(Generation {
                 scope: scope.to_owned(),
                 revision,
@@ -1112,7 +1134,7 @@ impl Kernel {
     /// kernel.commit(candidate).unwrap();
     /// kernel.commit(candidate).unwrap();
     /// ```
-    pub fn commit(&self, prepared: Prepared) -> Result<u64, CommitError> {
+    pub fn commit(&self, mut prepared: Prepared) -> Result<u64, CommitError> {
         let generation = &prepared.generation;
         if !prepared
             .owner
@@ -1172,6 +1194,8 @@ impl Kernel {
             self.event_capacity,
         );
         state.events_changed.notify_all();
+        drop(state);
+        prepared.tasks.activate();
         Ok(revision)
     }
 
@@ -1473,6 +1497,8 @@ pub struct Prepared {
     owner: Weak<()>,
     base_revision: u64,
     availability: AvailabilityBasis,
+    // Abort and join private tasks before releasing their resources.
+    tasks: PendingTasks,
     generation: Arc<Generation>,
     // Drop the private resources before returning the capacity reservation.
     _permit: PreparationPermit,
@@ -1480,6 +1506,7 @@ pub struct Prepared {
 
 struct Preparation {
     base_revision: u64,
+    serial: u64,
     availability: AvailabilityBasis,
     resources: Resources,
     task_pool: Arc<TaskPool>,
@@ -1855,6 +1882,7 @@ pub enum PrepareError {
         cleanup: Vec<CleanupFailure>,
     },
     RevisionExhausted,
+    PreparationExhausted,
 }
 
 impl fmt::Display for PrepareError {
@@ -1922,6 +1950,9 @@ impl fmt::Display for PrepareError {
                 )
             }
             Self::RevisionExhausted => f.write_str("the scope has no remaining revision numbers"),
+            Self::PreparationExhausted => {
+                f.write_str("the scope has no remaining preparation numbers")
+            }
         }
     }
 }

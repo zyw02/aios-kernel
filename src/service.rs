@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::assembly::DependencyRoutes;
 use crate::runtime::{Admission, Generation, State};
+use crate::task::{PendingTasks, TaskPool};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
@@ -96,6 +97,8 @@ pub struct StartContext<'a> {
     pub(crate) bindings: &'a Bindings,
     pub(crate) component: &'a mut Started,
     pub(crate) events: &'a ComponentEvents,
+    pub(crate) task_pool: &'a Arc<TaskPool>,
+    pub(crate) pending_tasks: &'a mut PendingTasks,
 }
 
 impl StartContext<'_> {
@@ -103,6 +106,18 @@ impl StartContext<'_> {
     /// to the service or its owned tasks and becomes usable on commit.
     pub fn events(&self) -> ComponentEvents {
         self.events.clone()
+    }
+
+    /// Reserve a managed background task for this component. Its callback can
+    /// start after publication and its resources remain available until it exits.
+    /// The reservation counts against the scope's task limit during preparation.
+    pub fn spawn_on_activation(
+        &mut self,
+        name: &str,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        self.pending_tasks
+            .add(self.task_pool, &self.events.owner, name, task)
     }
 
     pub fn with_dependency<S: Service, R>(
