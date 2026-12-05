@@ -42,11 +42,17 @@ jobs:
           cargo +1.98.1 run --locked --example native_profiles
           cargo +1.98.1 run --locked --example native_profiles --features example-expanded
       - name: Measure example binaries on the hosted runner
+        shell: bash
         run: |
           cargo +1.98.1 build --locked --release --example native_profiles
           cp target/release/examples/native_profiles "$RUNNER_TEMP/lean-profile"
           cargo +1.98.1 build --locked --release --example native_profiles --features example-expanded
           python3 verification/profile_sample.py "$RUNNER_TEMP/lean-profile" target/release/examples/native_profiles | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure managed task scheduling on the hosted runner
+        shell: bash
+        run: |
+          cargo +1.98.1 build --locked --release --example task_scheduling
+          python3 verification/profile_sample.py --task-scheduling target/release/examples/task_scheduling | tee -a "$GITHUB_STEP_SUMMARY"
 
   model:
     runs-on: ubuntu-latest
