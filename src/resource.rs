@@ -1,0 +1,154 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use crate::runtime::run_component;
+use crate::service::{Binding, Bindings, Cleanup, Started};
+use crate::task::{InstanceId, TaskOwner};
+use crate::{CallContext, CleanupFailure, Manifest, Plan, ServiceId};
+
+pub(crate) type Owners = BTreeMap<&'static str, Arc<TaskOwner>>;
+
+// Every owner of an instance also owns its dependencies. Releasing ownership
+// in reverse order keeps dependencies available to the last owner's cleanup.
+pub(crate) struct Resources {
+    order: Vec<&'static str>,
+    instances: BTreeMap<&'static str, Arc<Instance>>,
+    pub(crate) bindings: Bindings,
+}
+
+struct Instance {
+    manifest: Arc<Manifest>,
+    bindings: BTreeMap<ServiceId, Arc<Binding>>,
+    cleanup: Mutex<Vec<Cleanup>>,
+    task_owner: Arc<TaskOwner>,
+}
+
+impl Resources {
+    pub(crate) fn new(order: Vec<&'static str>) -> Self {
+        Self {
+            order,
+            instances: BTreeMap::new(),
+            bindings: Bindings::new(),
+        }
+    }
+
+    fn insert(&mut self, instance: Arc<Instance>) {
+        self.bindings.extend(
+            instance
+                .bindings
+                .iter()
+                .map(|(&id, binding)| (id, Arc::downgrade(binding))),
+        );
+        self.instances.insert(instance.manifest.id, instance);
+    }
+
+    pub(crate) fn start(&mut self, started: Started, revision: u64) {
+        let task_owner = TaskOwner::new(started.manifest.id, revision);
+        self.insert(Arc::new(Instance {
+            manifest: started.manifest,
+            bindings: started.bindings,
+            cleanup: Mutex::new(started.cleanup),
+            task_owner: Arc::new(task_owner),
+        }));
+    }
+
+    pub(crate) fn contains(&self, component: &str) -> bool {
+        self.instances.contains_key(component)
+    }
+
+    pub(crate) fn reuse(
+        &mut self,
+        previous: &Self,
+        plan: &Plan,
+        old_plan: &Plan,
+        withdrawn: &BTreeSet<&str>,
+    ) {
+        for &id in plan.startup_order() {
+            if let Some(instance) = previous.instances.get(id)
+                && !withdrawn.contains(id)
+                && old_plan.dependencies(id) == plan.dependencies(id)
+                && plan
+                    .dependencies(id)
+                    .expect("selected component")
+                    .iter()
+                    .all(|&provider| self.contains(provider))
+            {
+                self.insert(instance.clone());
+            }
+        }
+    }
+
+    pub(crate) fn pin(&self, plan: &Plan, component: &'static str) -> Self {
+        let closure = plan.dependency_closure(component);
+        let order = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| closure.contains(id))
+            .collect();
+        let mut pinned = Self::new(order);
+        for id in closure {
+            pinned.insert(self.instances[id].clone());
+        }
+        pinned
+    }
+
+    pub(crate) fn owners(&self) -> Owners {
+        self.instances
+            .iter()
+            .map(|(&id, instance)| (id, instance.task_owner.clone()))
+            .collect()
+    }
+
+    pub(crate) fn retained(&self, removed: &BTreeSet<InstanceId>) -> Vec<&'static str> {
+        self.instances
+            .values()
+            .filter(|instance| {
+                removed.contains(&instance.task_owner.id) && Arc::strong_count(instance) > 1
+            })
+            .map(|instance| instance.manifest.id)
+            .collect()
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<CleanupFailure> {
+        let mut failures = Vec::new();
+        for &id in self.order.iter().rev() {
+            let Some(instance) = self.instances.remove(id).and_then(Arc::into_inner) else {
+                continue;
+            };
+            let cleanup = instance.cleanup.into_inner().expect("component cleanups");
+            for cleanup in cleanup.into_iter().rev() {
+                if let Err(reason) = run_component(|| {
+                    cleanup(CallContext {
+                        owner: &instance.manifest,
+                        bindings: &self.bindings,
+                        generation: None,
+                    })
+                }) {
+                    failures.push(CleanupFailure {
+                        component: id,
+                        reason,
+                    });
+                }
+            }
+            for binding in instance.bindings.into_values() {
+                if let Err(reason) = run_component(|| {
+                    drop(binding);
+                    Ok(())
+                }) {
+                    failures.push(CleanupFailure {
+                        component: id,
+                        reason,
+                    });
+                }
+            }
+        }
+        failures
+    }
+}
+
+impl Drop for Resources {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}

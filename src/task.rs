@@ -1,0 +1,229 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::resource::Resources;
+use crate::runtime::run_component;
+use crate::{CallError, StartResult, TaskFailure, TaskInfo};
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct InstanceId {
+    pub(crate) component: &'static str,
+    pub(crate) revision: u64,
+}
+
+pub(crate) struct TaskOwner {
+    pub(crate) id: InstanceId,
+    cancelled: AtomicBool,
+}
+
+impl TaskOwner {
+    pub(crate) fn new(component: &'static str, revision: u64) -> Self {
+        Self {
+            id: InstanceId {
+                component,
+                revision,
+            },
+            cancelled: AtomicBool::new(false),
+        }
+    }
+}
+
+pub(crate) struct TaskPool {
+    state: Mutex<TaskState>,
+    changed: Condvar,
+    limit: usize,
+}
+
+#[derive(Default)]
+struct TaskState {
+    next: u64,
+    tasks: BTreeMap<u64, (InstanceId, TaskInfo)>,
+    failures: VecDeque<(InstanceId, TaskFailure)>,
+    omitted: BTreeMap<InstanceId, usize>,
+}
+
+impl TaskPool {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(TaskState::default()),
+            changed: Condvar::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn add(
+        self: &Arc<Self>,
+        owner: &Arc<TaskOwner>,
+        name: &str,
+    ) -> Result<TaskTicket, CallError> {
+        let mut state = self.state.lock().expect("task pool");
+        if owner.cancelled.load(Ordering::Relaxed) {
+            return Err(CallError::Withdrawn(owner.id.component));
+        }
+        if state.tasks.len() == self.limit {
+            return Err(CallError::TaskLimit(self.limit));
+        }
+        let id = state
+            .next
+            .checked_add(1)
+            .ok_or_else(|| CallError::TaskStart("task identifiers exhausted".into()))?;
+        state.next = id;
+        state.tasks.insert(
+            id,
+            (
+                owner.id,
+                TaskInfo {
+                    id,
+                    component: owner.id.component,
+                    name: name.to_owned(),
+                },
+            ),
+        );
+        Ok(TaskTicket {
+            id,
+            pool: self.clone(),
+            owner: owner.clone(),
+            failure: None,
+        })
+    }
+
+    pub(crate) fn cancel<'a>(&self, owners: impl IntoIterator<Item = &'a TaskOwner>) {
+        let _state = self.state.lock().expect("task pool");
+        for owner in owners {
+            owner.cancelled.store(true, Ordering::Release);
+        }
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait_for_idle(&self, owners: &BTreeSet<InstanceId>, budget: Duration) -> bool {
+        let busy = |state: &mut TaskState| {
+            state
+                .tasks
+                .values()
+                .any(|(owner, _)| owners.contains(owner))
+        };
+        let state = self.state.lock().expect("task pool");
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, budget, busy)
+            .expect("task pool");
+        !busy(&mut state)
+    }
+
+    pub(crate) fn pending(&self, owners: &BTreeSet<InstanceId>) -> Vec<TaskInfo> {
+        self.state
+            .lock()
+            .expect("task pool")
+            .tasks
+            .values()
+            .filter(|(owner, _)| owners.contains(owner))
+            .map(|(_, task)| task.clone())
+            .collect()
+    }
+
+    pub(crate) fn take_failures(&self, owners: &BTreeSet<InstanceId>) -> (Vec<TaskFailure>, usize) {
+        let mut state = self.state.lock().expect("task pool");
+        let mut failures = Vec::new();
+        for _ in 0..state.failures.len() {
+            let (owner, failure) = state.failures.pop_front().expect("recorded task failure");
+            if owners.contains(&owner) {
+                failures.push(failure);
+            } else {
+                state.failures.push_back((owner, failure));
+            }
+        }
+        let omitted = owners
+            .iter()
+            .filter_map(|owner| state.omitted.remove(owner))
+            .fold(0usize, usize::saturating_add);
+        (failures, omitted)
+    }
+}
+
+pub(crate) struct TaskTicket {
+    id: u64,
+    pool: Arc<TaskPool>,
+    owner: Arc<TaskOwner>,
+    pub(crate) failure: Option<String>,
+}
+
+impl TaskTicket {
+    fn cancellation(&self) -> TaskCancellation<'_> {
+        TaskCancellation {
+            pool: &self.pool,
+            owner: &self.owner,
+        }
+    }
+
+    pub(crate) fn spawn(
+        self,
+        resources: Resources,
+        task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
+    ) -> Result<(), CallError> {
+        let lease = TaskLease {
+            _resources: resources,
+            ticket: self,
+        };
+        std::thread::Builder::new()
+            .spawn(move || lease.run(task))
+            .map_err(|error| CallError::TaskStart(error.to_string()))?;
+        Ok(())
+    }
+}
+
+struct TaskLease {
+    // Release service ownership before removing the task from the registry,
+    // including when thread creation fails and the closure is dropped.
+    _resources: Resources,
+    ticket: TaskTicket,
+}
+
+impl TaskLease {
+    fn run(mut self, task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult) {
+        self.ticket.failure = run_component(|| task(self.ticket.cancellation())).err();
+    }
+}
+
+impl Drop for TaskTicket {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().expect("task pool");
+        let (owner, task) = state.tasks.remove(&self.id).expect("registered task");
+        if let Some(reason) = self.failure.take() {
+            if state.failures.len() == self.pool.limit
+                && let Some((discarded, _)) = state.failures.pop_front()
+            {
+                let omitted = state.omitted.entry(discarded).or_default();
+                *omitted = omitted.saturating_add(1);
+            }
+            state
+                .failures
+                .push_back((owner, TaskFailure { task, reason }));
+        }
+        self.pool.changed.notify_all();
+    }
+}
+
+/// A signal for cooperative cancellation scoped to one component instance.
+pub struct TaskCancellation<'a> {
+    pool: &'a TaskPool,
+    owner: &'a TaskOwner,
+}
+
+impl TaskCancellation<'_> {
+    pub fn is_cancelled(&self) -> bool {
+        self.owner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Return whether cancellation was requested before the waiting budget expired.
+    pub fn wait(&self, budget: Duration) -> bool {
+        let state = self.pool.state.lock().expect("task pool");
+        let (_state, _) = self
+            .pool
+            .changed
+            .wait_timeout_while(state, budget, |_| !self.is_cancelled())
+            .expect("task pool");
+        self.is_cancelled()
+    }
+}

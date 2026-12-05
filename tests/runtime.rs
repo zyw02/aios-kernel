@@ -24,6 +24,15 @@ impl Service for View {
     type Api = usize;
 }
 
+struct Bridge;
+impl Service for Bridge {
+    const ID: ServiceId = ServiceId {
+        name: "test.bridge",
+        major: 1,
+    };
+    type Api = ();
+}
+
 struct Health;
 impl Service for Health {
     const ID: ServiceId = ServiceId {
@@ -146,15 +155,23 @@ fn old_handle_rejects_new_calls_and_inflight_dependencies_keep_their_original_vi
     register_store(&mut builder, "new", "new");
     builder
         .register(
-            Manifest::new("view")
+            Manifest::new("bridge")
                 .requires::<Store>(1)
+                .provides::<Bridge>(0),
+            |ctx| ctx.publish::<Bridge>(Box::new(())),
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Bridge>(0)
                 .provides::<View>(0),
             |ctx| ctx.publish::<View>(Box::new(17)),
         )
         .unwrap();
     let kernel = builder.build();
     kernel
-        .commit(kernel.prepare("scope", &["old", "view"]).unwrap())
+        .commit(kernel.prepare("scope", &["old", "bridge", "view"]).unwrap())
         .unwrap();
     let old_handle = kernel.service::<View>("scope").unwrap();
     let inflight = kernel.service::<View>("scope").unwrap();
@@ -165,22 +182,29 @@ fn old_handle_rejects_new_calls_and_inflight_dependencies_keep_their_original_vi
             .call(|_, ctx| {
                 entered.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(2)).unwrap();
-                ctx.with_dependency::<Store, _>(|value, _| value.clone())
-                    .unwrap()
+                ctx.with_dependency::<Bridge, _>(|_, ctx| {
+                    ctx.with_dependency::<Store, _>(|value, _| value.clone())
+                        .unwrap()
+                })
+                .unwrap()
             })
             .unwrap()
     });
     ready.recv_timeout(Duration::from_secs(2)).unwrap();
     kernel
-        .commit(kernel.prepare("scope", &["new", "view"]).unwrap())
+        .commit(kernel.prepare("scope", &["new", "bridge", "view"]).unwrap())
         .unwrap();
     assert_eq!(old_handle.call(|value, _| *value), Err(CallError::Retired));
     let current = kernel.service::<View>("scope").unwrap();
     assert_eq!(
         current
-            .call(|_, ctx| ctx
-                .with_dependency::<Store, _>(|value, _| value.clone())
-                .unwrap())
+            .call(|_, ctx| {
+                ctx.with_dependency::<Bridge, _>(|_, ctx| {
+                    ctx.with_dependency::<Store, _>(|value, _| value.clone())
+                        .unwrap()
+                })
+                .unwrap()
+            })
             .unwrap(),
         "new"
     );
@@ -560,4 +584,176 @@ fn retirement_backlog_blocks_only_changes_in_the_affected_scope() {
         kernel.commit(kernel.prepare("main", &["old"]).unwrap()),
         Ok(3)
     );
+}
+
+#[test]
+fn unrelated_switch_preserves_instance_handle_and_accounted_background_work() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = KernelBuilder::new();
+    builder.task_limit(std::num::NonZeroUsize::MIN);
+    let observed = log.clone();
+    builder
+        .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("store cleaned");
+                Ok(())
+            });
+            ctx.publish::<Store>(Box::new("retained".into()))
+        })
+        .unwrap();
+    let observed = log.clone();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            move |ctx| {
+                observed.lock().unwrap().push("view started");
+                let log = observed.clone();
+                ctx.defer(move |ctx| {
+                    assert_eq!(
+                        ctx.with_dependency::<Store, _>(|value, _| value.clone())?,
+                        "retained"
+                    );
+                    log.lock().unwrap().push("view cleaned");
+                    Ok(())
+                });
+                ctx.publish::<View>(Box::new(17))
+            },
+        )
+        .unwrap();
+    let observed = log.clone();
+    builder
+        .register(Manifest::new("unrelated"), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("unrelated cleaned");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(
+            kernel
+                .prepare("scope", &["store", "view", "unrelated"])
+                .unwrap(),
+        )
+        .unwrap();
+    let handle = kernel.service::<View>("scope").unwrap();
+    let (probe, check) = mpsc::channel();
+    let (observation, observed) = mpsc::channel();
+    let (finish, done) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    handle
+        .call(|_, ctx| {
+            ctx.spawn_task("retained task", move |signal| {
+                check.recv_timeout(timeout)?;
+                observation.send(signal.is_cancelled())?;
+                observation.send(signal.wait(timeout))?;
+                done.recv_timeout(timeout)?;
+                Err("retained failure".into())
+            })
+        })
+        .unwrap()
+        .unwrap();
+
+    kernel
+        .commit(kernel.prepare("scope", &["store", "view"]).unwrap())
+        .unwrap();
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(handle.call(|value, _| *value), Ok(17));
+    assert_eq!(*log.lock().unwrap(), ["view started", "unrelated cleaned"]);
+    assert_eq!(
+        handle
+            .call(|_, ctx| ctx.spawn_task("over scope budget", |_| Ok(())))
+            .unwrap(),
+        Err(CallError::TaskLimit(1))
+    );
+    probe.send(()).unwrap();
+    assert!(!observed.recv_timeout(timeout).unwrap());
+
+    kernel
+        .commit(kernel.prepare("scope", &[]).unwrap())
+        .unwrap();
+    assert!(observed.recv_timeout(timeout).unwrap());
+    assert_eq!(handle.call(|value, _| *value), Err(CallError::Retired));
+    let pending = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(pending.pending, 1);
+    assert_eq!(
+        pending.pending_retirements[0].tasks[0].name,
+        "retained task"
+    );
+    assert_eq!(*log.lock().unwrap(), ["view started", "unrelated cleaned"]);
+    finish.send(()).unwrap();
+    let cleaned = kernel.collect_retired(timeout);
+    assert_eq!(cleaned.pending, 0);
+    assert_eq!(cleaned.cleaned[0].revision, 2);
+    assert_eq!(
+        cleaned.cleaned[0].task_failures[0].reason,
+        "retained failure"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "view started",
+            "unrelated cleaned",
+            "view cleaned",
+            "store cleaned"
+        ]
+    );
+}
+
+#[test]
+fn stale_candidate_releases_shared_dependency_after_its_own_cleanup() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let observed = log.clone();
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("store");
+                Ok(())
+            });
+            ctx.publish::<Store>(Box::new("shared".into()))
+        })
+        .unwrap();
+    let observed = log.clone();
+    builder
+        .register(Manifest::new("new").requires::<Store>(1), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |ctx| {
+                let value = ctx.with_dependency::<Store, _>(|value, _| value.clone())?;
+                assert_eq!(value, "shared");
+                log.lock().unwrap().push("new");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["store"]).unwrap())
+        .unwrap();
+    let candidate = kernel.prepare("scope", &["store", "new"]).unwrap();
+    kernel
+        .commit(kernel.prepare("scope", &[]).unwrap())
+        .unwrap();
+    let pending = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(pending.pending, 1);
+    assert_eq!(
+        pending.pending_retirements[0].retained_components,
+        ["store"]
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(matches!(
+        kernel.commit(candidate),
+        Err(CommitError::Stale { .. })
+    ));
+    assert_eq!(*log.lock().unwrap(), ["new"]);
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(*log.lock().unwrap(), ["new", "store"]);
 }

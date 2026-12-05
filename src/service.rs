@@ -2,9 +2,9 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-use crate::runtime::Generation;
+use crate::runtime::{Generation, State};
 use crate::{Manifest, Service, ServiceId, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
@@ -134,16 +134,17 @@ impl CallContext<'_> {
     }
 }
 
-/// A callable handle bound to one committed assembly. The inner service is borrowed
-/// for each call, and the handle cannot keep a retired assembly alive.
+/// A callable handle to one service instance in one scope. The inner service is
+/// borrowed for each call. The handle remains valid while the instance is reused.
 pub struct ServiceHandle<S> {
-    pub(crate) generation: Weak<Generation>,
-    pub(crate) component: &'static str,
+    pub(crate) state: Weak<Mutex<State>>,
+    pub(crate) scope: String,
+    pub(crate) expected: Weak<Binding>,
     pub(crate) marker: std::marker::PhantomData<fn() -> S>,
 }
 
 impl<S: Service> ServiceHandle<S> {
-    /// Start a service call if its assembly is still open to new work.
+    /// Start a call if the bound instance can accept work in the scope.
     ///
     /// The callback's result cannot borrow the service.
     ///
@@ -162,9 +163,15 @@ impl<S: Service> ServiceHandle<S> {
         &self,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
-        let generation = self.generation.upgrade().ok_or(CallError::Retired)?;
-        let _admission = generation.admit(self.component)?;
-        invoke::<S, R>(&generation.bindings, Some(&generation), run)
+        let state = self.state.upgrade().ok_or(CallError::Retired)?;
+        let admission =
+            state
+                .lock()
+                .expect("kernel state")
+                .admit(&self.scope, S::ID, &self.expected)?;
+        drop(state);
+        let generation = admission.generation();
+        invoke::<S, R>(&generation.bindings, Some(generation), run)
     }
 }
 
@@ -225,10 +232,9 @@ impl fmt::Display for CallError {
             Self::TaskOutsideCall => {
                 f.write_str("background work requires a committed service call")
             }
-            Self::TaskLimit(limit) => write!(
-                f,
-                "the assembly reached its background task limit of {limit}"
-            ),
+            Self::TaskLimit(limit) => {
+                write!(f, "the scope reached its background task limit of {limit}")
+            }
             Self::TaskStart(reason) => write!(f, "failed to start background work: {reason}"),
         }
     }

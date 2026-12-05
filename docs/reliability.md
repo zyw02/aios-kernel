@@ -3,7 +3,7 @@
 ## 微内核设计原则
 
 - 内核只持有必须统一判断的服务绑定、作用域、修订、调用准入和资源归属。组件的执行、数据管理与业务策略由上层实现。组件启动、调用、清理和订阅者逻辑在内核状态锁之外执行。
-- 用私有构造的接口约束权限。组件通过当前调用借用服务，准备结果消耗后才能提交一次。运行时仍用修订和准入状态检查长期句柄。
+- 用私有构造的接口约束权限。组件通过当前调用借用服务，准备结果消耗后才能提交一次。运行时通过当前服务绑定和实例准入状态检查长期句柄。
 - 原生同进程组件属于可信代码。内核窗口只覆盖经服务容器登记的服务、清理回调和任务。资源的操作系统权限由部署环境管理。
 - 每项内核要求关联失效后果、预期处理和验证证据。参考 seL4 对可信代码范围和验证假设的明确定义。参考 ISO 26262-6 软件开发阶段的需求、架构、单元及集成验证要求。ISO 26262 的适用范围是道路车辆功能安全。以下证据用于 AIOS 底座的工程验收。[seL4 验证范围](https://sel4.systems/Verification/proofs) · [ISO 26262-6](https://www.iso.org/standard/68388.html)
 
@@ -22,7 +22,8 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K07 | 清理回调失败，中断同一组件的其他清理 | 逐项记录清理失败，继续执行剩余回调 | `cleanup_failure_does_not_skip_remaining_callbacks` |
 | K08 | 应用错过回收，或连续切换使多个退役修订积压，耗尽资源 | 每个作用域有单独的退役预算。超额时保留现行配置，回收后允许重试 | TLA+ `RetirementIsBounded`，`retirement_backlog_blocks_only_changes_in_the_affected_scope`。目标设备资源测量待验收 |
 | K09 | 宿主已报告故障，替代组件启动失败或旧候选提交，使失效能力继续接收请求 | 独立撤回故障分支并通知任务取消。每次提交校验最新可用性。恢复后重新装配 | `observed_dependency_loss_revokes_callers_before_a_failing_replacement`、`latest_availability_blocks_prepared_components_even_without_an_active_assembly` 及在途依赖和恢复用例 |
-| K10 | 成功变更仍重建无关组件，导致内部状态丢失或资源占用增加 | 复用依赖绑定保持不变的实例 | 设计和验收待完成 |
+| K10 | 成功变更仍重建无关组件，导致内部状态丢失、后台任务中断或资源占用增加 | 留用健康且依赖实例未变的组件。留用实例的句柄和后台任务连续有效 | `unrelated_switch_preserves_instance_handle_and_accounted_background_work`。在途调用测试覆盖传递依赖更换 |
+| K11 | 候选或旧视图仍需访问依赖时，退出清理提前销毁共享实例 | 资源持有包含依赖闭包。待清理报告列出仍被其他视图持有的退役实例，持有结束后逆序回收 | `stale_candidate_releases_shared_dependency_after_its_own_cleanup` |
 
 ## 形式化检查及范围
 

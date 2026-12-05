@@ -6,11 +6,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::service::{Bindings, Started};
+use crate::resource::{Owners, Resources};
+use crate::service::{Binding, Bindings, Started};
+use crate::task::{InstanceId, TaskPool};
 use crate::{
-    AssemblyError, CallContext, CallError, Catalog, CommitEvent, EventBatch, EventCursor,
-    EventError, Manifest, Plan, ScopeChange, Service, ServiceHandle, StartContext, StartResult,
-    Suspension,
+    AssemblyError, CallError, Catalog, CommitEvent, EventBatch, EventCursor, EventError, Manifest,
+    Plan, ScopeChange, Service, ServiceHandle, ServiceId, StartContext, StartResult, Suspension,
+    TaskCancellation,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -46,7 +48,7 @@ impl KernelBuilder {
         self
     }
 
-    /// Maximum number of live background tasks per assembly. Defaults to 64.
+    /// Maximum number of live background tasks per scope. Defaults to 64.
     pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.task_limit = Some(limit);
         self
@@ -66,7 +68,7 @@ impl KernelBuilder {
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
         }
     }
 }
@@ -79,18 +81,56 @@ pub struct Kernel {
     event_capacity: usize,
     task_limit: usize,
     retirement_limit: usize,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     active: BTreeMap<String, Arc<Generation>>,
-    retired: Vec<Arc<Generation>>,
+    retired: Vec<Retirement>,
     events: BTreeMap<String, VecDeque<CommitEvent>>,
     availability: BTreeMap<String, BTreeSet<&'static str>>,
 }
 
 impl State {
+    fn preparation(&self, scope: &str, plan: &Plan, task_limit: usize) -> Preparation {
+        let mut resources = Resources::new(plan.startup_order().to_vec());
+        let task_pool = if let Some(previous) = self.active.get(scope) {
+            let activity = previous.gate.state.lock().expect("call gate");
+            let previous_resources = previous.resources.lock().expect("assembly resources");
+            resources.reuse(
+                previous_resources.as_ref().expect("active resources"),
+                plan,
+                &previous.plan,
+                &activity.withdrawn,
+            );
+            previous.task_pool.clone()
+        } else {
+            Arc::new(TaskPool::new(task_limit))
+        };
+        Preparation {
+            base_revision: self.revision(scope),
+            resources,
+            task_pool,
+        }
+    }
+
+    pub(crate) fn admit(
+        &self,
+        scope: &str,
+        service: ServiceId,
+        expected: &Weak<Binding>,
+    ) -> Result<Admission, CallError> {
+        let generation = self.active.get(scope).ok_or(CallError::Retired)?;
+        let binding = generation
+            .bindings
+            .get(&service)
+            .filter(|binding| binding.ptr_eq(expected))
+            .and_then(Weak::upgrade)
+            .ok_or(CallError::Retired)?;
+        generation.admit(binding.component())
+    }
+
     fn revision(&self, scope: &str) -> u64 {
         self.events
             .get(scope)
@@ -144,8 +184,7 @@ impl State {
                 self.revision(scope)
                     .checked_add(1)
                     .ok_or(PrepareError::RevisionExhausted)?;
-                activity.withdrawn.extend(withdrawn.iter().copied());
-                generation.gate.idle.notify_all();
+                generation.withdraw(&mut activity, &withdrawn);
             }
             withdrawn
         } else {
@@ -154,11 +193,12 @@ impl State {
         for generation in self
             .retired
             .iter()
+            .map(|retired| &retired.generation)
             .filter(|generation| generation.scope == scope)
         {
             let mut activity = generation.gate.state.lock().expect("call gate");
             let withdrawn = generation.new_withdrawals(&available, &activity);
-            activity.withdrawn.extend(withdrawn);
+            generation.withdraw(&mut activity, &withdrawn);
         }
         self.availability.insert(scope.to_owned(), available);
         if withdrawn.is_empty() {
@@ -188,14 +228,14 @@ impl Kernel {
     /// active assembly alone. Start callbacks and cleanup run outside state locks.
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
         let plan = self.plan(selected).map_err(PrepareError::Plan)?;
-        let base_revision = {
+        let preparation = {
             let state = self.state.lock().expect("kernel state");
             if let Some(id) = state.unavailable(scope, &plan) {
                 return Err(PrepareError::Unavailable(id));
             }
-            state.revision(scope)
+            state.preparation(scope, &plan, self.task_limit)
         };
-        self.prepare_plan(scope, plan, base_revision)
+        self.prepare_plan(scope, plan, preparation)
     }
 
     /// Apply the transitive subset of a valid configuration that can currently run.
@@ -216,7 +256,7 @@ impl Kernel {
         let target = self
             .plan(configured)
             .map(|plan| plan.resolve_available(&available));
-        let (target, suspended, revision, unchanged) = {
+        let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
             state
                 .observe(scope, available, self.event_capacity)
@@ -232,16 +272,17 @@ impl Kernel {
                         activity.withdrawn.is_empty()
                             && current.plan.startup_order() == target.startup_order()
                     });
-            (target, suspended, state.revision(scope), unchanged)
+            if unchanged {
+                return Ok(ReconcileReport {
+                    revision: state.revision(scope),
+                    suspended,
+                });
+            }
+            let preparation = state.preparation(scope, &target, self.task_limit);
+            (target, suspended, preparation)
         };
-        if unchanged {
-            return Ok(ReconcileReport {
-                revision,
-                suspended,
-            });
-        }
         let prepared = self
-            .prepare_plan(scope, target, revision)
+            .prepare_plan(scope, target, preparation)
             .map_err(ReconcileError::Prepare)?;
         let revision = self.commit(prepared).map_err(ReconcileError::Commit)?;
         Ok(ReconcileReport {
@@ -254,20 +295,26 @@ impl Kernel {
         &self,
         scope: &str,
         plan: Plan,
-        base_revision: u64,
+        preparation: Preparation,
     ) -> Result<Prepared, PrepareError> {
+        let Preparation {
+            base_revision,
+            mut resources,
+            task_pool,
+        } = preparation;
         let revision = base_revision
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
-        let mut started = Vec::with_capacity(plan.startup_order().len());
-        let mut bindings = Bindings::new();
         for &id in plan.startup_order() {
+            if resources.contains(id) {
+                continue;
+            }
             let manifest = self.catalog.manifest(id).expect("registered component");
             let mut component = Started::new(Arc::new(manifest.clone()));
             let start = &self.startup[id];
             let result = run_component(|| {
                 start(&mut StartContext {
-                    bindings: &bindings,
+                    bindings: &resources.bindings,
                     component: &mut component,
                 })
             });
@@ -280,18 +327,12 @@ impl Kernel {
                 }
                 Ok(())
             });
-            bindings.extend(
-                component
-                    .bindings
-                    .iter()
-                    .map(|(&id, binding)| (id, Arc::downgrade(binding))),
-            );
-            started.push(component);
+            resources.start(component, revision);
             if let Err(reason) = result {
                 return Err(PrepareError::Component {
                     id,
                     reason,
-                    cleanup: stop(&bindings, started),
+                    cleanup: resources.finish(),
                 });
             }
         }
@@ -303,9 +344,11 @@ impl Kernel {
                 scope: scope.to_owned(),
                 revision,
                 plan,
-                bindings,
-                started: Mutex::new(Some(started)),
-                gate: Gate::new(self.task_limit),
+                bindings: resources.bindings.clone(),
+                owners: resources.owners(),
+                resources: Mutex::new(Some(resources)),
+                task_pool,
+                gate: Gate::default(),
             }),
         })
     }
@@ -344,11 +387,11 @@ impl Kernel {
         if let Some(id) = state.unavailable(&generation.scope, &generation.plan) {
             return Err(CommitError::Unavailable(id));
         }
-        if let Some(previous) = state.active.get(&generation.scope) {
+        if state.active.contains_key(&generation.scope) {
             let pending = state
                 .retired
                 .iter()
-                .filter(|retired| retired.scope == generation.scope)
+                .filter(|retired| retired.generation.scope == generation.scope)
                 .count();
             if pending >= self.retirement_limit {
                 return Err(CommitError::RetirementBacklog {
@@ -356,13 +399,15 @@ impl Kernel {
                     limit: self.retirement_limit,
                 });
             }
-            previous.gate.close();
         }
         let scope = generation.scope.clone();
         let revision = generation.revision;
         let components = generation.plan.startup_order().to_vec();
-        if let Some(previous) = state.active.insert(generation.scope.clone(), generation) {
-            state.retired.push(previous);
+        if let Some(previous) = state
+            .active
+            .insert(generation.scope.clone(), generation.clone())
+        {
+            state.retired.push(Retirement::new(previous, &generation));
         }
         state.record(
             CommitEvent {
@@ -426,30 +471,37 @@ impl Kernel {
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
         let state = self.state.lock().expect("kernel state");
         let generation = state.active.get(scope)?;
-        let binding = generation.bindings.get(&S::ID)?.upgrade()?;
-        let component = binding.component();
-        (binding.matches::<S>() && generation.provider_available(component).is_ok()).then(|| {
-            ServiceHandle {
-                generation: Arc::downgrade(generation),
-                component,
+        let expected = generation.bindings.get(&S::ID)?;
+        let binding = expected.upgrade()?;
+        (binding.matches::<S>() && generation.provider_available(binding.component()).is_ok()).then(
+            || ServiceHandle {
+                state: Arc::downgrade(&self.state),
+                scope: scope.to_owned(),
+                expected: expected.clone(),
                 marker: std::marker::PhantomData,
-            }
-        })
+            },
+        )
     }
 
     /// Wait up to `budget` for retired calls to drain, then run ready cleanups.
-    /// The budget applies to waiting for calls. Synchronous cleanup runs to completion.
+    /// The budget applies to waiting for calls and tasks. Instances still held
+    /// by another view remain pending. Synchronous cleanup runs to completion.
     pub fn collect_retired(&self, budget: Duration) -> ReapReport {
         let retired = self.state.lock().expect("kernel state").retired.clone();
         let start = Instant::now();
         let mut cleaned = Vec::new();
-        for generation in &retired {
+        for retired in &retired {
+            let generation = &retired.generation;
             if generation
                 .gate
                 .wait_for_idle(budget.saturating_sub(start.elapsed()))
-                && let Some(failures) = generation.finish()
+                && generation
+                    .task_pool
+                    .wait_for_idle(&retired.owners, budget.saturating_sub(start.elapsed()))
+                && let Some(failures) = generation.finish(&retired.owners)
             {
-                let (task_failures, omitted_task_failures) = generation.gate.take_task_failures();
+                let (task_failures, omitted_task_failures) =
+                    generation.task_pool.take_failures(&retired.owners);
                 cleaned.push(RetiredAssembly {
                     scope: generation.scope.clone(),
                     revision: generation.revision,
@@ -461,7 +513,7 @@ impl Kernel {
                     .lock()
                     .expect("kernel state")
                     .retired
-                    .retain(|candidate| !Arc::ptr_eq(candidate, generation));
+                    .retain(|candidate| !Arc::ptr_eq(&candidate.generation, generation));
             }
         }
         let pending_retirements: Vec<_> = self
@@ -470,13 +522,15 @@ impl Kernel {
             .expect("kernel state")
             .retired
             .iter()
-            .map(|generation| {
+            .map(|retired| {
+                let generation = &retired.generation;
                 let activity = generation.gate.state.lock().expect("call gate");
                 PendingRetirement {
                     scope: generation.scope.clone(),
                     revision: generation.revision,
                     active_calls: activity.calls,
-                    tasks: activity.tasks.values().cloned().collect(),
+                    tasks: generation.task_pool.pending(&retired.owners),
+                    retained_components: generation.retained(&retired.owners),
                 }
             })
             .collect();
@@ -490,9 +544,12 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        let state = self.state.get_mut().expect("kernel state");
+        let state = self.state.lock().expect("kernel state");
         for generation in state.active.values() {
             generation.gate.close();
+            generation
+                .task_pool
+                .cancel(generation.owners.values().map(Arc::as_ref));
         }
     }
 }
@@ -505,12 +562,46 @@ pub struct Prepared {
     generation: Arc<Generation>,
 }
 
+struct Preparation {
+    base_revision: u64,
+    resources: Resources,
+    task_pool: Arc<TaskPool>,
+}
+
+#[derive(Clone)]
+struct Retirement {
+    generation: Arc<Generation>,
+    owners: BTreeSet<InstanceId>,
+}
+
+impl Retirement {
+    fn new(generation: Arc<Generation>, replacement: &Generation) -> Self {
+        generation.gate.close();
+        let removed: Vec<_> = generation
+            .owners
+            .iter()
+            .filter(|&(id, owner)| {
+                replacement
+                    .owners
+                    .get(id)
+                    .is_none_or(|new| !Arc::ptr_eq(owner, new))
+            })
+            .map(|(_, owner)| owner.as_ref())
+            .collect();
+        generation.task_pool.cancel(removed.iter().copied());
+        let owners = removed.into_iter().map(|owner| owner.id).collect();
+        Self { generation, owners }
+    }
+}
+
 pub(crate) struct Generation {
     scope: String,
     revision: u64,
     plan: Plan,
     pub(crate) bindings: Bindings,
-    started: Mutex<Option<Vec<Started>>>,
+    resources: Mutex<Option<Resources>>,
+    owners: Owners,
+    task_pool: Arc<TaskPool>,
     gate: Gate,
 }
 
@@ -528,8 +619,17 @@ impl Generation {
             .collect()
     }
 
-    pub(crate) fn admit(&self, component: &'static str) -> Result<Admission<'_>, CallError> {
-        self.gate.admit(component)
+    fn withdraw(&self, activity: &mut Activity, components: &[&'static str]) {
+        activity.withdrawn.extend(components.iter().copied());
+        self.task_pool
+            .cancel(components.iter().map(|id| self.owners[id].as_ref()));
+    }
+
+    fn admit(self: &Arc<Self>, component: &'static str) -> Result<Admission, CallError> {
+        let mut activity = self.gate.state.lock().expect("call gate");
+        activity.check_open(component)?;
+        activity.calls += 1;
+        Ok(Admission(self.clone()))
     }
 
     pub(crate) fn provider_available(&self, component: &'static str) -> Result<(), CallError> {
@@ -541,98 +641,49 @@ impl Generation {
     }
 
     pub(crate) fn spawn_task(
-        self: &Arc<Self>,
+        &self,
         component: &'static str,
         name: &str,
         task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult + Send + 'static,
     ) -> Result<(), CallError> {
-        let id = {
-            let mut state = self.gate.state.lock().expect("call gate");
-            if state.closed {
-                return Err(CallError::Retired);
-            }
-            state.provider_available(component)?;
-            if state.tasks.len() == self.gate.task_limit {
-                return Err(CallError::TaskLimit(self.gate.task_limit));
-            }
-            let id = state
-                .next_task
-                .checked_add(1)
-                .ok_or_else(|| CallError::TaskStart("task identifiers exhausted".into()))?;
-            state.next_task = id;
-            state.tasks.insert(
-                id,
-                TaskInfo {
-                    id,
-                    component,
-                    name: name.to_owned(),
-                },
-            );
-            id
+        let (ticket, pinned) = {
+            let activity = self.gate.state.lock().expect("call gate");
+            activity.check_open(component)?;
+            let ticket = self.task_pool.add(&self.owners[component], name)?;
+            let resources = self.resources.lock().expect("assembly resources");
+            (
+                ticket,
+                resources
+                    .as_ref()
+                    .expect("open resources")
+                    .pin(&self.plan, component),
+            )
         };
-        let lease = TaskLease {
-            generation: self.clone(),
-            id,
-            component,
-            failure: None,
+        ticket.spawn(pinned, task)
+    }
+
+    fn retained(&self, owners: &BTreeSet<InstanceId>) -> Vec<&'static str> {
+        let resources = self.resources.lock().expect("assembly resources");
+        resources
+            .as_ref()
+            .map_or_else(Vec::new, |resources| resources.retained(owners))
+    }
+
+    fn finish(&self, owners: &BTreeSet<InstanceId>) -> Option<Vec<CleanupFailure>> {
+        let mut resources = {
+            let mut slot = self.resources.lock().expect("assembly resources");
+            // Retired instances cannot gain new owners. A private candidate
+            // or an older view can still hold its original ownership pins.
+            if !slot.as_ref()?.retained(owners).is_empty() {
+                return None;
+            }
+            slot.take().expect("resources checked above")
         };
-        std::thread::Builder::new()
-            .spawn(move || lease.run(task))
-            .map_err(|error| CallError::TaskStart(error.to_string()))?;
-        Ok(())
-    }
-
-    fn finish(&self) -> Option<Vec<CleanupFailure>> {
-        let started = self.started.lock().expect("started components").take()?;
-        Some(stop(&self.bindings, started))
+        Some(resources.finish())
     }
 }
 
-impl Drop for Generation {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
-
-fn stop(bindings: &Bindings, started: Vec<Started>) -> Vec<CleanupFailure> {
-    let mut failures = Vec::new();
-    for component in started.into_iter().rev() {
-        let Started {
-            manifest,
-            bindings: published,
-            cleanup,
-        } = component;
-        let id = manifest.id;
-        for cleanup in cleanup.into_iter().rev() {
-            if let Err(reason) = run_component(|| {
-                cleanup(CallContext {
-                    owner: &manifest,
-                    bindings,
-                    generation: None,
-                })
-            }) {
-                failures.push(CleanupFailure {
-                    component: id,
-                    reason,
-                });
-            }
-        }
-        for service in published.into_values() {
-            if let Err(reason) = run_component(|| {
-                drop(service);
-                Ok(())
-            }) {
-                failures.push(CleanupFailure {
-                    component: id,
-                    reason,
-                });
-            }
-        }
-    }
-    failures
-}
-
-fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
+pub(crate) fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(|| {
         run().map_err(|error| error.to_string())
     })) {
@@ -648,10 +699,10 @@ fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
     }
 }
 
+#[derive(Default)]
 struct Gate {
     state: Mutex<Activity>,
     idle: Condvar,
-    task_limit: usize,
 }
 
 #[derive(Default)]
@@ -659,15 +710,14 @@ struct Activity {
     closed: bool,
     calls: usize,
     withdrawn: BTreeSet<&'static str>,
-    next_task: u64,
-    tasks: BTreeMap<u64, TaskInfo>,
-    task_failures: VecDeque<TaskFailure>,
-    omitted_task_failures: usize,
 }
 
 impl Activity {
-    fn busy(&self) -> bool {
-        self.calls != 0 || !self.tasks.is_empty()
+    fn check_open(&self, component: &'static str) -> Result<(), CallError> {
+        if self.closed {
+            return Err(CallError::Retired);
+        }
+        self.provider_available(component)
     }
 
     fn provider_available(&self, component: &'static str) -> Result<(), CallError> {
@@ -676,31 +726,9 @@ impl Activity {
         }
         Ok(())
     }
-
-    fn task_cancelled(&self, component: &'static str) -> bool {
-        self.closed || self.withdrawn.contains(component)
-    }
 }
 
 impl Gate {
-    fn new(task_limit: usize) -> Self {
-        Self {
-            state: Mutex::new(Activity::default()),
-            idle: Condvar::new(),
-            task_limit,
-        }
-    }
-
-    fn admit(&self, component: &'static str) -> Result<Admission<'_>, CallError> {
-        let mut state = self.state.lock().expect("call gate");
-        if state.closed {
-            return Err(CallError::Retired);
-        }
-        state.provider_available(component)?;
-        state.calls += 1;
-        Ok(Admission(self))
-    }
-
     fn close(&self) {
         self.state.lock().expect("call gate").closed = true;
         self.idle.notify_all();
@@ -710,93 +738,28 @@ impl Gate {
         let state = self.state.lock().expect("call gate");
         let (state, _) = self
             .idle
-            .wait_timeout_while(state, budget, |state| state.busy())
+            .wait_timeout_while(state, budget, |state| state.calls != 0)
             .expect("call gate");
-        !state.busy()
-    }
-
-    fn take_task_failures(&self) -> (Vec<TaskFailure>, usize) {
-        let mut state = self.state.lock().expect("call gate");
-        (
-            state.task_failures.drain(..).collect(),
-            state.omitted_task_failures,
-        )
+        state.calls == 0
     }
 }
 
-pub(crate) struct Admission<'a>(&'a Gate);
+pub(crate) struct Admission(Arc<Generation>);
 
-impl Drop for Admission<'_> {
+impl Admission {
+    pub(crate) fn generation(&self) -> &Arc<Generation> {
+        &self.0
+    }
+}
+
+impl Drop for Admission {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("call gate");
-        state.calls -= 1;
-        if !state.busy() {
-            self.0.idle.notify_all();
-        }
-    }
-}
-
-struct TaskLease {
-    generation: Arc<Generation>,
-    id: u64,
-    component: &'static str,
-    failure: Option<String>,
-}
-
-impl TaskLease {
-    fn run(mut self, task: impl for<'scope> FnOnce(TaskCancellation<'scope>) -> StartResult) {
-        self.failure = run_component(|| {
-            task(TaskCancellation {
-                gate: &self.generation.gate,
-                component: self.component,
-            })
-        })
-        .err();
-    }
-}
-
-impl Drop for TaskLease {
-    fn drop(&mut self) {
-        let gate = &self.generation.gate;
+        let gate = &self.0.gate;
         let mut state = gate.state.lock().expect("call gate");
-        let task = state.tasks.remove(&self.id).expect("registered task");
-        if let Some(reason) = self.failure.take() {
-            if state.task_failures.len() == gate.task_limit {
-                state.task_failures.pop_front();
-                state.omitted_task_failures = state.omitted_task_failures.saturating_add(1);
-            }
-            state.task_failures.push_back(TaskFailure { task, reason });
-        }
-        if !state.busy() {
+        state.calls -= 1;
+        if state.calls == 0 {
             gate.idle.notify_all();
         }
-    }
-}
-
-/// A signal for cooperative cancellation when the owner is withdrawn or its assembly retires.
-pub struct TaskCancellation<'a> {
-    gate: &'a Gate,
-    component: &'static str,
-}
-
-impl TaskCancellation<'_> {
-    pub fn is_cancelled(&self) -> bool {
-        self.gate
-            .state
-            .lock()
-            .expect("call gate")
-            .task_cancelled(self.component)
-    }
-
-    /// Return whether cancellation was requested before the waiting budget expired.
-    pub fn wait(&self, budget: Duration) -> bool {
-        let state = self.gate.state.lock().expect("call gate");
-        let (state, _) = self
-            .gate
-            .idle
-            .wait_timeout_while(state, budget, |state| !state.task_cancelled(self.component))
-            .expect("call gate");
-        state.task_cancelled(self.component)
     }
 }
 
@@ -847,6 +810,7 @@ pub struct PendingRetirement {
     pub revision: u64,
     pub active_calls: usize,
     pub tasks: Vec<TaskInfo>,
+    pub retained_components: Vec<&'static str>,
 }
 
 #[derive(Debug, Eq, PartialEq)]

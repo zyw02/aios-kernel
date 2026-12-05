@@ -200,6 +200,21 @@ impl Plan {
         &self.ordered
     }
 
+    pub(crate) fn dependencies(&self, component: &str) -> Option<&BTreeSet<&'static str>> {
+        self.dependencies.get(component)
+    }
+
+    pub(crate) fn dependency_closure(&self, component: &'static str) -> BTreeSet<&'static str> {
+        let mut closure = BTreeSet::new();
+        let mut pending = vec![component];
+        while let Some(id) = pending.pop() {
+            if closure.insert(id) {
+                pending.extend(self.dependencies[id].iter().copied());
+            }
+        }
+        closure
+    }
+
     pub(crate) fn resolve_available(
         mut self,
         available: &BTreeSet<&str>,
