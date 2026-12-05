@@ -6,23 +6,44 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::configuration::{Configuration, ConfigurationType, Configurations};
 use crate::message::Messages;
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
     AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, ComponentInstance,
-    ComponentState, EventBatch, EventCursor, EventError, Manifest, MessageError, Plan,
-    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
-    ServiceId, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
+    ComponentSelection, ComponentState, EventBatch, EventCursor, EventError, Manifest,
+    MessageError, Plan, RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service,
+    ServiceHandle, ServiceId, StaleRegistry, StartContext, StartResult, Suspension,
+    TaskCancellation,
 };
 
-type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
+type Start =
+    Box<dyn for<'a> Fn(&mut StartContext<'a>, Option<&Configuration>) -> StartResult + Send + Sync>;
+
+struct Factory {
+    configuration: Option<ConfigurationType>,
+    start: Start,
+}
+
+struct ResolvedSelection {
+    plan: Plan,
+    configurations: Configurations,
+}
+
+fn unconfigured<'a>(selected: &[&'a str]) -> Vec<ComponentSelection<'a>> {
+    selected
+        .iter()
+        .copied()
+        .map(ComponentSelection::new)
+        .collect()
+}
 
 #[derive(Default)]
 pub struct KernelBuilder {
     catalog: Catalog,
-    startup: BTreeMap<&'static str, Start>,
+    startup: BTreeMap<&'static str, Factory>,
     event_capacity: Option<NonZeroUsize>,
     message_capacity: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
@@ -42,9 +63,43 @@ impl KernelBuilder {
         manifest: Manifest,
         start: impl for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync + 'static,
     ) -> Result<(), AssemblyError> {
+        self.register_factory(
+            manifest,
+            Factory {
+                configuration: None,
+                start: Box::new(move |ctx, _| start(ctx)),
+            },
+        )
+    }
+
+    /// Register a native component whose factory requires typed configuration.
+    pub fn register_configured<C: Send + Sync + 'static>(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'a> Fn(&mut StartContext<'a>, &C) -> StartResult + Send + Sync + 'static,
+    ) -> Result<(), AssemblyError> {
+        self.register_factory(
+            manifest,
+            Factory {
+                configuration: Some(ConfigurationType::of::<C>()),
+                start: Box::new(move |ctx, configuration| {
+                    let value = configuration
+                        .and_then(Configuration::get::<C>)
+                        .expect("validated configuration");
+                    start(ctx, value)
+                }),
+            },
+        )
+    }
+
+    fn register_factory(
+        &mut self,
+        manifest: Manifest,
+        factory: Factory,
+    ) -> Result<(), AssemblyError> {
         let id = manifest.id;
         self.catalog.register(manifest)?;
-        self.startup.insert(id, Box::new(start));
+        self.startup.insert(id, factory);
         Ok(())
     }
 
@@ -114,7 +169,7 @@ impl KernelBuilder {
 /// A native component runtime with an independent committed assembly per scope.
 pub struct Kernel {
     catalog: Catalog,
-    startup: BTreeMap<&'static str, Start>,
+    startup: BTreeMap<&'static str, Factory>,
     identity: Arc<()>,
     event_capacity: usize,
     task_limit: usize,
@@ -246,19 +301,20 @@ impl Scope {
 
     fn preparation(
         &self,
-        plan: &Plan,
+        selection: &ResolvedSelection,
         task_limit: usize,
         permit: PreparationPermit,
     ) -> Preparation {
-        let mut resources = Resources::new(plan.startup_order().to_vec());
+        let mut resources = Resources::new(selection.plan.startup_order().to_vec());
         let task_pool = if let Some(previous) = &self.active {
             let activity = previous.gate.state.lock().expect("call gate");
             let previous_resources = previous.resources.lock().expect("assembly resources");
             resources.reuse(
                 previous_resources.as_ref().expect("active resources"),
-                plan,
+                &selection.plan,
                 &previous.plan,
                 &activity.withdrawn,
+                &selection.configurations,
             );
             previous.task_pool.clone()
         } else {
@@ -270,6 +326,23 @@ impl Scope {
             task_pool,
             permit,
         }
+    }
+
+    fn matches_selection(&self, selection: &ResolvedSelection) -> bool {
+        self.active
+            .as_ref()
+            .map_or(selection.plan.startup_order().is_empty(), |current| {
+                let activity = current.gate.state.lock().expect("call gate");
+                activity.withdrawn.is_empty()
+                    && current.plan.startup_order() == selection.plan.startup_order()
+                    && current
+                        .resources
+                        .lock()
+                        .expect("assembly resources")
+                        .as_ref()
+                        .expect("active resources")
+                        .matches_configurations(&selection.configurations)
+            })
     }
 
     fn check_event_access(&self, events: &ComponentEvents) -> Result<(), MessageError> {
@@ -454,10 +527,60 @@ impl Kernel {
         self.catalog.plan(selected)
     }
 
+    /// The required Rust configuration type, reported as a diagnostic name.
+    pub fn configuration_type(&self, component: &str) -> Option<&'static str> {
+        self.startup
+            .get(component)?
+            .configuration
+            .map(|kind| kind.name)
+    }
+
+    /// Validate a configured assembly without executing any component.
+    pub fn plan_configured(
+        &self,
+        selected: &[ComponentSelection<'_>],
+    ) -> Result<Plan, PrepareError> {
+        Ok(self.resolve_selection(selected)?.plan)
+    }
+
+    fn resolve_selection(
+        &self,
+        selected: &[ComponentSelection<'_>],
+    ) -> Result<ResolvedSelection, PrepareError> {
+        let names: Vec<_> = selected.iter().map(ComponentSelection::id).collect();
+        let plan = self.plan(&names).map_err(PrepareError::Plan)?;
+        let mut configurations = Configurations::new();
+        for choice in selected {
+            let (&id, factory) = self
+                .startup
+                .get_key_value(choice.id)
+                .expect("planned component");
+            match (factory.configuration, choice.configuration.as_ref()) {
+                (None, None) => {}
+                (Some(_), None) => return Err(PrepareError::ConfigurationRequired(id)),
+                (None, Some(_)) => return Err(PrepareError::UnexpectedConfiguration(id)),
+                (Some(expected), Some(value)) if !expected.matches(value.kind) => {
+                    return Err(PrepareError::ConfigurationMismatch {
+                        component: id,
+                        expected: expected.name,
+                        actual: value.kind.name,
+                    });
+                }
+                (Some(_), Some(value)) => {
+                    configurations.insert(id, value.clone());
+                }
+            }
+        }
+        Ok(ResolvedSelection {
+            plan,
+            configurations,
+        })
+    }
+
     /// Validate and start a candidate privately. A failed candidate leaves the
     /// active assembly alone. Start callbacks and cleanup run outside state locks.
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
-        self.prepare_selection(scope, selected, None)
+        self.prepare_configured(scope, &unconfigured(selected))
     }
 
     /// Prepare only when the inspected scope is still current. A subsequent
@@ -467,16 +590,34 @@ impl Kernel {
         snapshot: &RegistrySnapshot,
         selected: &[&str],
     ) -> Result<Prepared, PrepareError> {
+        self.prepare_configured_at(snapshot, &unconfigured(selected))
+    }
+
+    /// Prepare a selection with typed configuration for each applicable component.
+    pub fn prepare_configured(
+        &self,
+        scope: &str,
+        selected: &[ComponentSelection<'_>],
+    ) -> Result<Prepared, PrepareError> {
+        self.prepare_selection(scope, selected, None)
+    }
+
+    /// Prepare a configured selection only if the inspected scope is still current.
+    pub fn prepare_configured_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+        selected: &[ComponentSelection<'_>],
+    ) -> Result<Prepared, PrepareError> {
         self.prepare_selection(&snapshot.scope, selected, Some(snapshot))
     }
 
     fn prepare_selection(
         &self,
         scope: &str,
-        selected: &[&str],
+        selected: &[ComponentSelection<'_>],
         snapshot: Option<&RegistrySnapshot>,
     ) -> Result<Prepared, PrepareError> {
-        let plan = self.plan(selected).map_err(PrepareError::Plan)?;
+        let selection = self.resolve_selection(selected)?;
         let preparation = {
             let mut state = self.state.lock().expect("kernel state");
             if let Some(snapshot) = snapshot
@@ -487,20 +628,20 @@ impl Kernel {
             {
                 return Err(PrepareError::StaleRegistry);
             }
-            self.reserve_preparation(&mut state, scope, &plan)?
+            self.reserve_preparation(&mut state, scope, &selection)?
         };
-        self.prepare_plan(scope, plan, preparation)
+        self.prepare_plan(scope, selection, preparation)
     }
 
     fn reserve_preparation(
         &self,
         state: &mut State,
         name: &str,
-        plan: &Plan,
+        selection: &ResolvedSelection,
     ) -> Result<Preparation, PrepareError> {
         if let Some(scope) = state.scopes.get(name) {
             scope.check_open(name)?;
-            if let Some(id) = scope.unavailable(plan) {
+            if let Some(id) = scope.unavailable(&selection.plan) {
                 return Err(PrepareError::Unavailable(id));
             }
             if scope.preparing == self.scope_preparation_limit {
@@ -519,7 +660,7 @@ impl Kernel {
             state: Arc::downgrade(&self.state),
             scope: name.to_owned(),
         };
-        let preparation = scope.preparation(plan, self.task_limit, permit);
+        let preparation = scope.preparation(selection, self.task_limit, permit);
         state.preparing += 1;
         Ok(preparation)
     }
@@ -535,18 +676,35 @@ impl Kernel {
         configured: &[&str],
         available: &[&str],
     ) -> Result<ReconcileReport, ReconcileError> {
+        self.reconcile_configured(scope, &unconfigured(configured), available)
+    }
+
+    /// Reconcile availability and a selection with typed component configuration.
+    pub fn reconcile_configured(
+        &self,
+        scope: &str,
+        configured: &[ComponentSelection<'_>],
+        available: &[&str],
+    ) -> Result<ReconcileReport, ReconcileError> {
         let available: BTreeSet<_> = available
             .iter()
             .filter_map(|id| self.catalog.manifest(id).map(|manifest| manifest.id))
             .collect();
-        let target = self
-            .plan(configured)
-            .map(|plan| plan.resolve_available(&available));
+        let target = self.resolve_selection(configured).map(|selection| {
+            let (plan, suspended) = selection.plan.resolve_available(&available);
+            (
+                ResolvedSelection {
+                    plan,
+                    configurations: selection.configurations,
+                },
+                suspended,
+            )
+        });
         let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
             let target = match target {
                 Err(error) if !state.scopes.contains_key(scope) => {
-                    return Err(ReconcileError::Prepare(PrepareError::Plan(error)));
+                    return Err(ReconcileError::Prepare(error));
                 }
                 result => result,
             };
@@ -563,17 +721,8 @@ impl Kernel {
             current_scope
                 .check_open(scope)
                 .map_err(ReconcileError::Prepare)?;
-            let (target, suspended) =
-                target.map_err(|error| ReconcileError::Prepare(PrepareError::Plan(error)))?;
-            let unchanged = current_scope.active.as_ref().map_or(
-                target.startup_order().is_empty(),
-                |current| {
-                    let activity = current.gate.state.lock().expect("call gate");
-                    activity.withdrawn.is_empty()
-                        && current.plan.startup_order() == target.startup_order()
-                },
-            );
-            if unchanged {
+            let (target, suspended) = target.map_err(ReconcileError::Prepare)?;
+            if current_scope.matches_selection(&target) {
                 return Ok(ReconcileReport {
                     revision: current_scope.revision(),
                     suspended,
@@ -597,9 +746,13 @@ impl Kernel {
     fn prepare_plan(
         &self,
         scope: &str,
-        plan: Plan,
+        selection: ResolvedSelection,
         mut preparation: Preparation,
     ) -> Result<Prepared, PrepareError> {
+        let ResolvedSelection {
+            plan,
+            configurations,
+        } = selection;
         let revision = preparation
             .base_revision
             .checked_add(1)
@@ -624,12 +777,16 @@ impl Kernel {
                 manifest: manifest.clone(),
             };
             let start = &self.startup[id];
+            let configuration = configurations.get(id);
             let result = run_component(|| {
-                start(&mut StartContext {
-                    bindings: &preparation.resources.bindings,
-                    component: &mut component,
-                    events: &events,
-                })
+                (start.start)(
+                    &mut StartContext {
+                        bindings: &preparation.resources.bindings,
+                        component: &mut component,
+                        events: &events,
+                    },
+                    configuration,
+                )
             });
             let result = result.and_then(|()| {
                 for export in &manifest.exports {
@@ -640,7 +797,9 @@ impl Kernel {
                 }
                 Ok(())
             });
-            preparation.resources.start(component, events.owner);
+            preparation
+                .resources
+                .start(component, events.owner, configuration);
             if let Err(reason) = result {
                 return Err(PrepareError::Component {
                     id,
@@ -1320,6 +1479,13 @@ pub struct PendingRetirement {
 pub enum PrepareError {
     Plan(AssemblyError),
     StaleRegistry,
+    ConfigurationRequired(&'static str),
+    UnexpectedConfiguration(&'static str),
+    ConfigurationMismatch {
+        component: &'static str,
+        expected: &'static str,
+        actual: &'static str,
+    },
     Unavailable(&'static str),
     ScopeClosing(String),
     ScopeLimit(usize),
@@ -1341,6 +1507,20 @@ impl fmt::Display for PrepareError {
         match self {
             Self::Plan(error) => error.fmt(f),
             Self::StaleRegistry => StaleRegistry.fmt(f),
+            Self::ConfigurationRequired(component) => {
+                write!(f, "component {component} requires configuration")
+            }
+            Self::UnexpectedConfiguration(component) => {
+                write!(f, "component {component} does not accept configuration")
+            }
+            Self::ConfigurationMismatch {
+                component,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "component {component} requires configuration of type {expected}, received {actual}"
+            ),
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
             Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::ScopeLimit(limit) => write!(f, "kernel scope limit of {limit} reached"),

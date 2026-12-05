@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::time::Duration;
 
-use aios_kernel::{CallContext, CallError, KernelBuilder, Manifest, Service, ServiceId};
+use aios_kernel::{
+    CallContext, CallError, ComponentSelection, KernelBuilder, Manifest, Service, ServiceId,
+};
 
 struct Journal;
 impl Service for Journal {
@@ -17,6 +19,10 @@ trait ReadJournal: Send + Sync {
 }
 
 struct InMemoryJournal(Vec<&'static str>);
+
+struct JournalSettings {
+    entries: &'static [&'static str],
+}
 
 impl ReadJournal for InMemoryJournal {
     fn entries(&self) -> &[&str] {
@@ -59,9 +65,12 @@ impl ReportService for DetailedReport {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut builder = KernelBuilder::new();
-    builder.register(Manifest::new("journal").provides::<Journal>(0), |ctx| {
-        ctx.publish::<Journal>(Box::new(InMemoryJournal(vec!["opened", "verified"])))
-    })?;
+    builder.register_configured(
+        Manifest::new("journal").provides::<Journal>(0),
+        |ctx, settings: &JournalSettings| {
+            ctx.publish::<Journal>(Box::new(InMemoryJournal(settings.entries.to_vec())))
+        },
+    )?;
     builder.register(
         Manifest::new("summary")
             .requires::<Journal>(0)
@@ -77,15 +86,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     let kernel = builder.build();
-    let initial = ["journal", "summary"];
+    let journal = ComponentSelection::configured(
+        "journal",
+        JournalSettings {
+            entries: &["opened", "verified"],
+        },
+    );
+    let initial = [journal.clone(), ComponentSelection::new("summary")];
     let (_, mut subscriber) = kernel.subscribe("local");
-    kernel.commit(kernel.prepare("local", &initial)?)?;
+    kernel.commit(kernel.prepare_configured("local", &initial)?)?;
     let previous = kernel.service::<Report>("local").expect("assembled report");
     assert_eq!(previous.call(|report, ctx| report.read(ctx))??, "2 entries");
 
     #[cfg(feature = "example-expanded")]
     {
-        kernel.commit(kernel.prepare("local", &["journal", "details"])?)?;
+        let previous_journal = kernel
+            .service::<Journal>("local")
+            .expect("assembled journal");
+        let detailed = [journal, ComponentSelection::new("details")];
+        kernel.commit(kernel.prepare_configured("local", &detailed)?)?;
+        assert_eq!(
+            previous_journal.call(|journal, _| journal.entries().len())?,
+            2
+        );
         assert_eq!(
             previous.call(|report, ctx| report.read(ctx)),
             Err(CallError::Retired)

@@ -1,11 +1,12 @@
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitError, ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError,
-    ReconcileError, ScopeChange, ScopeClosure, ScopePhase, Service, ServiceId, StaleRegistry,
-    Suspension, SuspensionReason,
+    CallError, CommitError, ComponentSelection, ComponentState, EventBatch, KernelBuilder,
+    Manifest, PrepareError, ReconcileError, ScopeChange, ScopeClosure, ScopePhase, Service,
+    ServiceId, StaleRegistry, Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -1071,4 +1072,248 @@ fn close_revokes_active_services_even_with_a_full_retirement_backlog() {
     let report = kernel.collect_retired(timeout);
     assert_eq!(report.pending, 0);
     assert_eq!(report.closed_scopes[0].scope, "main");
+}
+
+#[test]
+fn configuration_is_validated_before_any_component_start() {
+    struct Settings(&'static str);
+
+    let mut builder = KernelBuilder::new();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed = starts.clone();
+    builder
+        .register(Manifest::new("a-plain"), move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let observed = starts.clone();
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            move |ctx, settings: &Settings| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                ctx.publish::<Store>(Box::new(settings.0.into()))
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.configuration_type("store"),
+        Some(std::any::type_name::<Settings>())
+    );
+    assert_eq!(kernel.configuration_type("a-plain"), None);
+    assert!(matches!(
+        kernel.prepare("main", &["a-plain", "store"]),
+        Err(PrepareError::ConfigurationRequired("store"))
+    ));
+    assert!(matches!(
+        kernel.prepare_configured(
+            "main",
+            &[
+                ComponentSelection::new("a-plain"),
+                ComponentSelection::configured("store", 7u64),
+            ]
+        ),
+        Err(PrepareError::ConfigurationMismatch {
+            component: "store",
+            actual: "u64",
+            ..
+        })
+    ));
+    assert!(matches!(
+        kernel.prepare_configured("main", &[ComponentSelection::configured("a-plain", ())]),
+        Err(PrepareError::UnexpectedConfiguration("a-plain"))
+    ));
+    let valid = [
+        ComponentSelection::new("a-plain"),
+        ComponentSelection::configured("store", Settings("configured")),
+    ];
+    assert_eq!(
+        kernel.plan_configured(&valid).unwrap().startup_order(),
+        ["a-plain", "store"]
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    assert!(kernel.registry("main").is_none());
+    kernel
+        .commit(kernel.prepare_configured("main", &valid).unwrap())
+        .unwrap();
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        kernel
+            .service::<Store>("main")
+            .unwrap()
+            .call(|value, _| value.clone()),
+        Ok("configured".into())
+    );
+}
+
+#[test]
+fn configured_updates_rebuild_only_the_changed_branch_in_one_scope() {
+    struct Settings(&'static str);
+
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            |ctx, settings: &Settings| {
+                if settings.0 == "invalid" {
+                    return Err("configuration rejected by factory".into());
+                }
+                ctx.publish::<Store>(Box::new(settings.0.into()))
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| {
+                let length = ctx.with_dependency::<Store, _>(|value, _| value.len())?;
+                ctx.publish::<View>(Box::new(length))
+            },
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let select = |value| {
+        [
+            ComponentSelection::configured("store", Settings(value)),
+            ComponentSelection::new("view"),
+            ComponentSelection::new("health"),
+        ]
+    };
+    let available = ["store", "view", "health"];
+    let initial = select("edge");
+    let server = select("server");
+    assert_eq!(
+        kernel
+            .reconcile_configured("edge", &initial, &available)
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("server", &server).unwrap()),
+        Ok(1)
+    );
+    let first = kernel.registry("edge").unwrap();
+    let old_view = kernel.service::<View>("edge").unwrap();
+    let health = kernel.service::<Health>("edge").unwrap();
+    assert_eq!(old_view.call(|value, _| *value), Ok(4));
+    assert_eq!(
+        kernel
+            .reconcile_configured("edge", &initial.clone(), &available)
+            .unwrap()
+            .revision,
+        1
+    );
+
+    let invalid = select("invalid");
+    assert!(matches!(
+        kernel.reconcile_configured("edge", &invalid, &available),
+        Err(ReconcileError::Prepare(PrepareError::Component {
+            id: "store",
+            ..
+        }))
+    ));
+    assert_eq!(kernel.status("edge").revision, 1);
+    assert_eq!(old_view.call(|value, _| *value), Ok(4));
+
+    let changed = select("terminal");
+    assert_eq!(
+        kernel
+            .reconcile_configured("edge", &changed, &available)
+            .unwrap()
+            .revision,
+        2
+    );
+    assert_eq!(old_view.call(|value, _| *value), Err(CallError::Retired));
+    assert_eq!(health.call(|value, _| *value), Ok(true));
+    let edge = kernel.registry("edge").unwrap();
+    assert_eq!(
+        edge.components
+            .iter()
+            .map(|entry| (entry.component, entry.activation_revision))
+            .collect::<Vec<_>>(),
+        [("health", 1), ("store", 2), ("view", 2)]
+    );
+    assert_eq!(
+        kernel
+            .service_at::<View>(&edge)
+            .unwrap()
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(8)
+    );
+    assert_eq!(
+        kernel
+            .service::<View>("server")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(6)
+    );
+    assert!(matches!(
+        kernel.prepare_configured_at(&first, &initial),
+        Err(PrepareError::StaleRegistry)
+    ));
+    assert_eq!(
+        kernel
+            .reconcile_configured("edge", &changed, &available)
+            .unwrap()
+            .revision,
+        2
+    );
+}
+
+#[test]
+fn invalid_configured_selection_still_applies_a_reported_dependency_loss() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            |ctx, value: &String| ctx.publish::<Store>(Box::new(value.clone())),
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(10)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let valid = [
+        ComponentSelection::configured("store", String::from("data")),
+        ComponentSelection::new("view"),
+    ];
+    kernel
+        .commit(kernel.prepare_configured("main", &valid).unwrap())
+        .unwrap();
+    let old = kernel.service::<View>("main").unwrap();
+    let invalid = [
+        ComponentSelection::configured("store", 0u16),
+        ComponentSelection::new("view"),
+    ];
+    assert!(matches!(
+        kernel.reconcile_configured("main", &invalid, &["view"]),
+        Err(ReconcileError::Prepare(
+            PrepareError::ConfigurationMismatch {
+                component: "store",
+                ..
+            }
+        ))
+    ));
+    assert_eq!(
+        old.call(|value, _| *value),
+        Err(CallError::Withdrawn("view"))
+    );
+    assert_eq!(kernel.status("main").revision, 2);
+    assert!(kernel.service::<Store>("main").is_none());
 }

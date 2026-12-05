@@ -2,6 +2,7 @@
 //! Type-checked service contracts and dependency plans for native components.
 
 mod assembly;
+mod configuration;
 mod event;
 mod message;
 mod registry;
@@ -14,6 +15,7 @@ pub use assembly::{
     AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceBinding,
     ServiceConsumer, ServiceId, Suspension, SuspensionReason,
 };
+pub use configuration::ComponentSelection;
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
 pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,

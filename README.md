@@ -10,4 +10,4 @@ AIOS 的纯 Rust 组件运行时。它解析组件依赖，在运行中装配、
 
 [查看 Rust CI](https://github.com/zyw02/aios-kernel/actions/workflows/ci.yml)
 
-CI 在 Linux x64 和 arm64 上执行格式检查、Clippy、Rust 测试和两个原生配置的运行验证。两个配置使用同一份 Rust 内核和服务接口。完整示例额外编入一个服务实现并在线切换。TLA+ 状态模型由独立的 CI 任务检查。
+CI 在 Linux x64 和 arm64 上执行格式检查、Clippy、Rust 测试和两个原生配置的运行验证。两份示例使用同一份 Rust 内核和服务接口，启动时传入类型化配置。完整示例额外编入一个服务实现并在线切换。TLA+ 状态模型由独立的 CI 任务检查。

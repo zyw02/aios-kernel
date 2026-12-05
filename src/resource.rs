@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use crate::configuration::{Configuration, Configurations};
 use crate::runtime::run_component;
 use crate::service::{Binding, Bindings, Cleanup, Started};
 use crate::task::{InstanceId, TaskOwner};
@@ -21,6 +22,7 @@ struct Instance {
     bindings: BTreeMap<ServiceId, Arc<Binding>>,
     cleanup: Mutex<Vec<Cleanup>>,
     task_owner: Arc<TaskOwner>,
+    configuration: Option<Arc<()>>,
 }
 
 impl Resources {
@@ -42,12 +44,18 @@ impl Resources {
         self.instances.insert(instance.manifest.id, instance);
     }
 
-    pub(crate) fn start(&mut self, started: Started, task_owner: Arc<TaskOwner>) {
+    pub(crate) fn start(
+        &mut self,
+        started: Started,
+        task_owner: Arc<TaskOwner>,
+        configuration: Option<&Configuration>,
+    ) {
         self.insert(Arc::new(Instance {
             manifest: started.manifest,
             bindings: started.bindings,
             cleanup: Mutex::new(started.cleanup),
             task_owner,
+            configuration: configuration.map(|configuration| configuration.identity.clone()),
         }));
     }
 
@@ -61,10 +69,12 @@ impl Resources {
         plan: &Plan,
         old_plan: &Plan,
         withdrawn: &BTreeSet<&str>,
+        configurations: &Configurations,
     ) {
         for &id in plan.startup_order() {
             if let Some(instance) = previous.instances.get(id)
                 && !withdrawn.contains(id)
+                && Configuration::matches(instance.configuration.as_ref(), configurations.get(id))
                 && old_plan.dependencies(id) == plan.dependencies(id)
                 && plan
                     .dependencies(id)
@@ -75,6 +85,12 @@ impl Resources {
                 self.insert(instance.clone());
             }
         }
+    }
+
+    pub(crate) fn matches_configurations(&self, configurations: &Configurations) -> bool {
+        self.instances.iter().all(|(id, instance)| {
+            Configuration::matches(instance.configuration.as_ref(), configurations.get(id))
+        })
     }
 
     pub(crate) fn pin(&self, plan: &Plan, component: &'static str) -> Self {
