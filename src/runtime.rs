@@ -6,13 +6,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::message::Messages;
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
-use crate::task::{InstanceId, TaskPool};
+use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
-    AssemblyError, CallError, Catalog, CommitEvent, EventBatch, EventCursor, EventError, Manifest,
-    Plan, ScopeChange, Service, ServiceHandle, ServiceId, StartContext, StartResult, Suspension,
-    TaskCancellation,
+    AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, EventBatch, EventCursor,
+    EventError, Manifest, MessageError, Plan, ScopeChange, Service, ServiceHandle, ServiceId,
+    StartContext, StartResult, Suspension, TaskCancellation,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -22,6 +23,7 @@ pub struct KernelBuilder {
     catalog: Catalog,
     startup: BTreeMap<&'static str, Start>,
     event_capacity: Option<NonZeroUsize>,
+    message_capacity: Option<NonZeroUsize>,
     task_limit: Option<NonZeroUsize>,
     retirement_limit: Option<NonZeroUsize>,
 }
@@ -48,6 +50,12 @@ impl KernelBuilder {
         self
     }
 
+    /// Number of messages retained per topic and scope. Defaults to 32.
+    pub fn message_capacity(&mut self, capacity: NonZeroUsize) -> &mut Self {
+        self.message_capacity = Some(capacity);
+        self
+    }
+
     /// Maximum number of live background tasks per scope. Defaults to 64.
     pub fn task_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.task_limit = Some(limit);
@@ -68,7 +76,9 @@ impl KernelBuilder {
             event_capacity: self.event_capacity.map_or(32, NonZeroUsize::get),
             task_limit: self.task_limit.map_or(64, NonZeroUsize::get),
             retirement_limit: self.retirement_limit.map_or(8, NonZeroUsize::get),
-            state: Arc::new(Mutex::new(State::default())),
+            state: Arc::new(Mutex::new(State::new(
+                self.message_capacity.map_or(32, NonZeroUsize::get),
+            ))),
         }
     }
 }
@@ -84,15 +94,27 @@ pub struct Kernel {
     state: Arc<Mutex<State>>,
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     active: BTreeMap<String, Arc<Generation>>,
     retired: Vec<Retirement>,
     events: BTreeMap<String, VecDeque<CommitEvent>>,
     availability: BTreeMap<String, BTreeSet<&'static str>>,
+    pub(crate) messages: Messages,
+    pub(crate) events_changed: Arc<Condvar>,
 }
 
 impl State {
+    fn new(message_capacity: usize) -> Self {
+        Self {
+            active: BTreeMap::new(),
+            retired: Vec::new(),
+            events: BTreeMap::new(),
+            availability: BTreeMap::new(),
+            messages: Messages::new(message_capacity),
+            events_changed: Arc::new(Condvar::new()),
+        }
+    }
+
     fn preparation(&self, scope: &str, plan: &Plan, task_limit: usize) -> Preparation {
         let mut resources = Resources::new(plan.startup_order().to_vec());
         let task_pool = if let Some(previous) = self.active.get(scope) {
@@ -131,6 +153,31 @@ impl State {
         generation.admit(binding.component())
     }
 
+    pub(crate) fn check_event_access(&self, events: &ComponentEvents) -> Result<u64, MessageError> {
+        let id = events.manifest.id;
+        let generation = self
+            .active
+            .get(events.scope.as_ref())
+            .filter(|generation| {
+                generation
+                    .owners
+                    .get(id)
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &events.owner))
+            })
+            .ok_or(MessageError::Inactive(id))?;
+        generation
+            .gate
+            .state
+            .lock()
+            .expect("call gate")
+            .check_open(id)
+            .map_err(|error| match error {
+                CallError::Withdrawn(_) => MessageError::Withdrawn(id),
+                _ => MessageError::Inactive(id),
+            })?;
+        Ok(self.revision(&events.scope))
+    }
+
     fn revision(&self, scope: &str) -> u64 {
         self.events
             .get(scope)
@@ -161,6 +208,30 @@ impl State {
             journal.pop_front();
         }
         journal.push_back(event);
+        self.events_changed.notify_all();
+    }
+
+    pub(crate) fn poll_scope_events(&self, scope: &str, revision: &mut u64) -> EventBatch {
+        let Some(journal) = self.events.get(scope) else {
+            return EventBatch::Events(Vec::new());
+        };
+        if journal
+            .front()
+            .is_some_and(|first| *revision < first.revision - 1)
+        {
+            let status = self.status(scope);
+            *revision = status.revision;
+            return EventBatch::Resync(status);
+        }
+        let events: Vec<_> = journal
+            .iter()
+            .filter(|event| event.revision > *revision)
+            .cloned()
+            .collect();
+        if let Some(last) = events.last() {
+            *revision = last.revision;
+        }
+        EventBatch::Events(events)
     }
 
     fn unavailable(&self, scope: &str, plan: &Plan) -> Option<&'static str> {
@@ -305,17 +376,30 @@ impl Kernel {
         let revision = base_revision
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
+        let event_scope: Arc<str> = Arc::from(scope);
         for &id in plan.startup_order() {
             if resources.contains(id) {
                 continue;
             }
-            let manifest = self.catalog.manifest(id).expect("registered component");
-            let mut component = Started::new(Arc::new(manifest.clone()));
+            let manifest = Arc::new(
+                self.catalog
+                    .manifest(id)
+                    .expect("registered component")
+                    .clone(),
+            );
+            let mut component = Started::new(manifest.clone());
+            let events = ComponentEvents {
+                state: Arc::downgrade(&self.state),
+                scope: event_scope.clone(),
+                owner: Arc::new(TaskOwner::new(id, revision)),
+                manifest: manifest.clone(),
+            };
             let start = &self.startup[id];
             let result = run_component(|| {
                 start(&mut StartContext {
                     bindings: &resources.bindings,
                     component: &mut component,
+                    events: &events,
                 })
             });
             let result = result.and_then(|()| {
@@ -327,7 +411,7 @@ impl Kernel {
                 }
                 Ok(())
             });
-            resources.start(component, revision);
+            resources.start(component, events.owner);
             if let Err(reason) = result {
                 return Err(PrepareError::Component {
                     id,
@@ -445,27 +529,11 @@ impl Kernel {
         {
             return Err(EventError);
         }
-        let state = self.state.lock().expect("kernel state");
-        let Some(journal) = state.events.get(&cursor.scope) else {
-            return Ok(EventBatch::Events(Vec::new()));
-        };
-        if journal
-            .front()
-            .is_some_and(|first| cursor.revision < first.revision - 1)
-        {
-            let status = state.status(&cursor.scope);
-            cursor.revision = status.revision;
-            return Ok(EventBatch::Resync(status));
-        }
-        let events: Vec<_> = journal
-            .iter()
-            .filter(|event| event.revision > cursor.revision)
-            .cloned()
-            .collect();
-        if let Some(last) = events.last() {
-            cursor.revision = last.revision;
-        }
-        Ok(EventBatch::Events(events))
+        Ok(self
+            .state
+            .lock()
+            .expect("kernel state")
+            .poll_scope_events(&cursor.scope, &mut cursor.revision))
     }
 
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
@@ -551,6 +619,7 @@ impl Drop for Kernel {
                 .task_pool
                 .cancel(generation.owners.values().map(Arc::as_ref));
         }
+        state.events_changed.notify_all();
     }
 }
 

@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+use crate::{Topic, TopicContract, TopicId};
+
 /// The stable name and major version of a service interface.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ServiceId {
@@ -77,6 +79,9 @@ pub struct Manifest {
     pub id: &'static str,
     pub exports: Vec<Export>,
     pub imports: Vec<Import>,
+    pub emits: Vec<TopicContract>,
+    pub observes: Vec<TopicContract>,
+    pub observes_lifecycle: bool,
 }
 
 impl Manifest {
@@ -85,6 +90,9 @@ impl Manifest {
             id,
             exports: Vec::new(),
             imports: Vec::new(),
+            emits: Vec::new(),
+            observes: Vec::new(),
+            observes_lifecycle: false,
         }
     }
 
@@ -97,11 +105,27 @@ impl Manifest {
         self.imports.push(Import::of::<S>(minimum_minor));
         self
     }
+
+    pub fn emits<T: Topic>(mut self) -> Self {
+        self.emits.push(TopicContract::of::<T>());
+        self
+    }
+
+    pub fn observes<T: Topic>(mut self) -> Self {
+        self.observes.push(TopicContract::of::<T>());
+        self
+    }
+
+    pub fn observes_lifecycle(mut self) -> Self {
+        self.observes_lifecycle = true;
+        self
+    }
 }
 
 #[derive(Default)]
 pub struct Catalog {
     manifests: BTreeMap<&'static str, Manifest>,
+    topics: BTreeMap<TopicId, TypeId>,
 }
 
 impl Catalog {
@@ -110,14 +134,25 @@ impl Catalog {
     }
 
     pub fn register(&mut self, manifest: Manifest) -> Result<(), AssemblyError> {
-        use std::collections::btree_map::Entry;
-        match self.manifests.entry(manifest.id) {
-            Entry::Vacant(entry) => {
-                entry.insert(manifest);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(AssemblyError::DuplicateComponent(manifest.id)),
+        if self.manifests.contains_key(manifest.id) {
+            return Err(AssemblyError::DuplicateComponent(manifest.id));
         }
+        let mut topics = BTreeMap::new();
+        for contract in manifest.emits.iter().chain(&manifest.observes) {
+            let id = contract.id();
+            if self
+                .topics
+                .get(&id)
+                .or_else(|| topics.get(&id))
+                .is_some_and(|marker| *marker != contract.marker)
+            {
+                return Err(AssemblyError::TopicMismatch(id));
+            }
+            topics.insert(id, contract.marker);
+        }
+        self.topics.extend(topics);
+        self.manifests.insert(manifest.id, manifest);
+        Ok(())
     }
 
     pub(crate) fn manifest(&self, id: &str) -> Option<&Manifest> {
@@ -315,6 +350,7 @@ fn order(
 #[derive(Debug, Eq, PartialEq)]
 pub enum AssemblyError {
     DuplicateComponent(&'static str),
+    TopicMismatch(TopicId),
     UnknownComponent(String),
     DuplicateSelection(&'static str),
     ConflictingProviders {
@@ -345,6 +381,7 @@ impl fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateComponent(id) => write!(f, "component {id} is already registered"),
+            Self::TopicMismatch(id) => write!(f, "different Rust contracts for topic {id}"),
             Self::UnknownComponent(id) => write!(f, "component {id} is not registered"),
             Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
             Self::ConflictingProviders {

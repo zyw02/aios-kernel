@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::runtime::{Generation, State};
-use crate::{Manifest, Service, ServiceId, TaskCancellation};
+use crate::{ComponentEvents, Manifest, Service, ServiceId, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
 pub type StartResult = Result<(), ComponentError>;
@@ -50,9 +50,16 @@ impl Started {
 pub struct StartContext<'a> {
     pub(crate) bindings: &'a Bindings,
     pub(crate) component: &'a mut Started,
+    pub(crate) events: &'a ComponentEvents,
 }
 
 impl StartContext<'_> {
+    /// Obtain this instance's declared event access. The handle can be passed
+    /// to the service or its owned tasks and becomes usable on commit.
+    pub fn events(&self) -> ComponentEvents {
+        self.events.clone()
+    }
+
     pub fn with_dependency<S: Service, R>(
         &self,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,

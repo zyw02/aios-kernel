@@ -3,6 +3,7 @@
 
 mod assembly;
 mod event;
+mod message;
 mod resource;
 mod runtime;
 mod service;
@@ -13,6 +14,10 @@ pub use assembly::{
     SuspensionReason,
 };
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
+pub use message::{
+    ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,
+    MessageSubscription, Topic, TopicContract, TopicId,
+};
 pub use runtime::{
     CleanupFailure, CommitError, Kernel, KernelBuilder, PendingRetirement, PrepareError, Prepared,
     ReapReport, ReconcileError, ReconcileReport, RetiredAssembly, ScopeStatus, TaskFailure,

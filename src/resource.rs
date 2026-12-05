@@ -42,13 +42,12 @@ impl Resources {
         self.instances.insert(instance.manifest.id, instance);
     }
 
-    pub(crate) fn start(&mut self, started: Started, revision: u64) {
-        let task_owner = TaskOwner::new(started.manifest.id, revision);
+    pub(crate) fn start(&mut self, started: Started, task_owner: Arc<TaskOwner>) {
         self.insert(Arc::new(Instance {
             manifest: started.manifest,
             bindings: started.bindings,
             cleanup: Mutex::new(started.cleanup),
-            task_owner: Arc::new(task_owner),
+            task_owner,
         }));
     }
 
