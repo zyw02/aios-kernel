@@ -6,9 +6,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, ClosedScope, CommitEvent, ComponentEvents, EventBatch, EventError, Kernel,
-    KernelBuilder, Manifest, MessageError, PrepareError, ReconcileError, ScopeChange, ScopeClosure,
-    ScopeLimits, ScopePhase, ScopeStatus, Service, ServiceId, Topic, TopicId,
+    AssemblyError, ClosedScope, CommitEvent, ComponentEvents, EventBatch, EventError,
+    EventWaitError, Kernel, KernelBuilder, Manifest, MessageError, PrepareError, ReconcileError,
+    ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, ScopeStatus, Service, ServiceId, Topic,
+    TopicId,
 };
 
 struct Update;
@@ -669,6 +670,156 @@ fn async_topic_wait_preserves_lag_and_releases_its_registration_on_cancellation(
         panic!("expected the next message");
     };
     assert_eq!(*batch.messages[0].payload, 3);
+}
+
+#[test]
+fn host_lifecycle_waits_share_the_scope_quota_with_component_subscriptions() {
+    let mut builder = KernelBuilder::new();
+    builder.async_event_wait_limit(NonZeroUsize::MIN);
+    register_topics(&mut builder);
+    let kernel = Arc::new(builder.build());
+    kernel
+        .commit(kernel.prepare("main", &["writer", "reader"]).unwrap())
+        .unwrap();
+    let (registry, mut cursor) = kernel.subscribe_registry("main").unwrap();
+    let writer = events::<Writer>(&kernel, "main");
+    let mut updates = events::<Reader>(&kernel, "main")
+        .subscribe::<Update>()
+        .unwrap();
+    let wakes = Arc::new(EventWake {
+        kernel: Arc::downgrade(&kernel),
+        ..EventWake::default()
+    });
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut host_wait = Box::pin(kernel.wait_events_async(&mut cursor));
+    fn assert_send(_: &impl Send) {}
+    assert_send(&host_wait);
+    assert!(host_wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 1);
+    assert!(matches!(
+        std::pin::pin!(updates.wait_async()).poll(&mut context),
+        Poll::Ready(Err(MessageError::AsyncWaitLimit(1)))
+    ));
+    writer.publish::<Update>(7).unwrap();
+    kernel
+        .commit(kernel.prepare("other", &[]).unwrap())
+        .unwrap();
+    assert_eq!(wakes.count.load(Ordering::Relaxed), 0);
+    drop(host_wait);
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 0);
+    assert_eq!(*updates.poll().unwrap().messages[0].payload, 7);
+
+    let mut component_wait = Box::pin(updates.wait_async());
+    assert!(component_wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(
+        std::pin::pin!(kernel.wait_events_async(&mut cursor)).poll(&mut context),
+        Poll::Ready(Err(EventWaitError::AsyncWaitLimit(1)))
+    );
+    drop(component_wait);
+
+    let mut host_wait = Box::pin(kernel.wait_events_async(&mut cursor));
+    assert!(host_wait.as_mut().poll(&mut context).is_pending());
+    let observation = kernel.begin_availability_observation(&registry).unwrap();
+    kernel
+        .report_availability(observation, &["reader"])
+        .unwrap();
+    assert_eq!(wakes.count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host_wait.as_mut().poll(&mut context),
+        Poll::Ready(Ok(EventBatch::Events(vec![CommitEvent {
+            scope: "main".into(),
+            revision: 2,
+            components: vec!["reader"],
+            change: ScopeChange::Withdrawal(vec!["writer"]),
+        }])))
+    );
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 0);
+}
+
+#[test]
+fn host_async_events_report_history_gaps_and_stop_at_scope_reopening() {
+    let kernel = KernelBuilder::new().build();
+    let foreign = KernelBuilder::new().build();
+    let (_, mut early) = kernel.subscribe("main");
+    let mut context = Context::from_waker(Waker::noop());
+    assert_eq!(
+        std::pin::pin!(foreign.wait_events_async(&mut early)).poll(&mut context),
+        Poll::Ready(Err(EventWaitError::Cursor(EventError::ForeignKernel)))
+    );
+    let uncommitted = kernel.prepare("main", &[]).unwrap();
+    assert_eq!(
+        std::pin::pin!(kernel.wait_events_async(&mut early)).poll(&mut context),
+        Poll::Ready(Err(EventWaitError::ScopeNotOpen))
+    );
+    drop(uncommitted);
+    kernel
+        .open_scope(
+            "main",
+            ScopeLimits {
+                lifecycle_history: NonZeroUsize::MIN,
+                async_event_waits: NonZeroUsize::MIN,
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    let (empty, mut cursor) = kernel.subscribe_registry("main").unwrap();
+    assert_eq!(empty.revision(), 0);
+    let stale_wake = Arc::new(EventWake::default());
+    let notify = Arc::new(EventWake::default());
+    let previous_waker = Waker::from(stale_wake.clone());
+    let waker = Waker::from(notify.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut wait = Box::pin(kernel.wait_events_async(&mut cursor));
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&previous_waker))
+            .is_pending()
+    );
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(1));
+    assert_eq!(stale_wake.count.load(Ordering::Relaxed), 0);
+    assert_eq!(notify.count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(Ok(EventBatch::Events(vec![CommitEvent {
+            scope: "main".into(),
+            revision: 1,
+            components: vec![],
+            change: ScopeChange::Assembly,
+        }])))
+    );
+    drop(wait);
+
+    let mut wait = Box::pin(kernel.wait_events_async(&mut cursor));
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    for revision in [2, 3] {
+        assert_eq!(
+            kernel.commit(kernel.prepare("main", &[]).unwrap()),
+            Ok(revision)
+        );
+    }
+    assert_eq!(notify.count.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(Ok(EventBatch::Resync(ScopeStatus {
+            revision: 3,
+            components: vec![],
+        })))
+    );
+    drop(wait);
+
+    let mut wait = Box::pin(kernel.wait_events_async(&mut cursor));
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    kernel.close_scope("main");
+    assert_eq!(notify.count.load(Ordering::Relaxed), 3);
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    kernel.open_scope("main", ScopeLimits::default()).unwrap();
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(Err(EventWaitError::Cursor(EventError::ScopeClosed)))
+    );
+    assert_eq!(kernel.scope_usage("main").unwrap().async_event_waits, 0);
 }
 
 #[test]

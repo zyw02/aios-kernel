@@ -12,7 +12,9 @@ use crate::availability::{Availability, AvailabilityBasis};
 use crate::component_batch::{Factory, FactoryRegistration, FactoryStart};
 use crate::configuration::{Configuration, Configurations};
 use crate::exclusive::{ExclusiveLease, ExclusiveResources};
-use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
+use crate::message::{
+    EventInterest, EventWaits, MessageLimits, Messages, WaitRegistration, WakeBatch,
+};
 use crate::preparation_cancellation::PreparationAttempt;
 use crate::quota::{InstancePermits, Permit, Quota, ScopeLimits};
 use crate::resource::{Owners, Resources};
@@ -23,10 +25,11 @@ use crate::task::{
 use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
-    EventBatch, EventCursor, EventError, ExclusiveResourceConflict, ExclusiveResourceFailure,
-    Manifest, MessageError, Plan, PreparationCancellation, RegisteredService, RegistrySnapshot,
-    ScopeChange, ScopePhase, Service, ServiceFuture, ServiceHandle, ServiceKey, StaleRegistry,
-    StartContext, StartResult, Suspension, TaskContext, UnregisterError,
+    EventBatch, EventCursor, EventError, EventWaitError, ExclusiveResourceConflict,
+    ExclusiveResourceFailure, Manifest, MessageError, Plan, PreparationCancellation,
+    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceFuture,
+    ServiceHandle, ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskContext,
+    UnregisterError,
 };
 
 struct ResolvedSelection {
@@ -474,6 +477,17 @@ impl Scope {
 
     fn has_event_identity(&self) -> bool {
         self.explicitly_opened || self.revision() != 0 || self.phase != ScopePhase::Open
+    }
+
+    fn bind_event_cursor(&self, expected: &mut Option<Weak<()>>) -> Result<(), EventError> {
+        if expected.is_some() || self.has_event_identity() {
+            let incarnation = Arc::downgrade(&self.identity);
+            let expected = expected.get_or_insert_with(|| incarnation.clone());
+            if !expected.ptr_eq(&incarnation) || self.phase != ScopePhase::Open {
+                return Err(EventError::ScopeClosed);
+            }
+        }
+        Ok(())
     }
 
     fn holds_component(&self, id: &str) -> bool {
@@ -1969,13 +1983,7 @@ impl Kernel {
 
     /// Read pending commit notifications without running subscriber code in the kernel.
     pub fn poll_events(&self, cursor: &mut EventCursor) -> Result<EventBatch, EventError> {
-        if !cursor
-            .owner
-            .upgrade()
-            .is_some_and(|owner| Arc::ptr_eq(&self.identity, &owner))
-        {
-            return Err(EventError::ForeignKernel);
-        }
+        self.check_event_cursor(cursor)?;
         let state = self.state.lock().expect("kernel state");
         let Some(scope) = state.scopes.get(&cursor.scope) else {
             return if cursor.incarnation.is_some() {
@@ -1984,16 +1992,60 @@ impl Kernel {
                 Ok(EventBatch::Events(Vec::new()))
             };
         };
-        if cursor.incarnation.is_some() || scope.has_event_identity() {
-            let incarnation = Arc::downgrade(&scope.identity);
-            let expected = cursor
-                .incarnation
-                .get_or_insert_with(|| incarnation.clone());
-            if !expected.ptr_eq(&incarnation) || scope.phase != ScopePhase::Open {
-                return Err(EventError::ScopeClosed);
-            }
-        }
+        scope.bind_event_cursor(&mut cursor.incarnation)?;
         Ok(scope.poll_events(&mut cursor.revision))
+    }
+
+    /// Await lifecycle changes on the caller's executor. Open the scope
+    /// explicitly to await its first commit. An unopened scope cannot
+    /// reserve wait capacity.
+    ///
+    /// Shares the scope's asynchronous wait limit with components. Dropping
+    /// the future releases its wait slot without advancing the cursor.
+    pub async fn wait_events_async(
+        &self,
+        cursor: &mut EventCursor,
+    ) -> Result<EventBatch, EventWaitError> {
+        self.check_event_cursor(cursor)?;
+        let name = &cursor.scope;
+        let incarnation = &mut cursor.incarnation;
+        let revision = &mut cursor.revision;
+        let mut registration = WaitRegistration::new(Arc::downgrade(&self.state), name);
+        poll_fn(|context| {
+            // The executor's waker may run code when cloned or dropped.
+            let mut waker = Some(context.waker().clone());
+            let mut state = self.state.lock().expect("kernel state");
+            let scope = state.scopes.get_mut(name).ok_or_else(|| {
+                if incarnation.is_some() {
+                    EventWaitError::from(EventError::ScopeClosed)
+                } else {
+                    EventWaitError::ScopeNotOpen
+                }
+            })?;
+            scope.bind_event_cursor(incarnation)?;
+            if incarnation.is_none() {
+                return Poll::Ready(Err(EventWaitError::ScopeNotOpen));
+            }
+            if scope.revision() > *revision {
+                return Poll::Ready(Ok(scope.poll_events(revision)));
+            }
+            registration
+                .register(
+                    &mut scope.event_waits,
+                    &EventInterest::Lifecycle,
+                    &mut waker,
+                )
+                .map_err(EventWaitError::AsyncWaitLimit)?;
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn check_event_cursor(&self, cursor: &EventCursor) -> Result<(), EventError> {
+        if !cursor.owner.ptr_eq(&Arc::downgrade(&self.identity)) {
+            return Err(EventError::ForeignKernel);
+        }
+        Ok(())
     }
 
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {

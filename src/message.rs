@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::poll_fn;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -135,10 +135,14 @@ impl ComponentEvents {
         topic: Option<TopicId>,
         mut read: impl FnMut(&Scope) -> Option<R>,
     ) -> Result<R, MessageError> {
-        let mut registration = WaitRegistration {
-            events: self,
-            identity: None,
+        let interest = match topic {
+            Some(id) => EventInterest::Topic {
+                id,
+                owner: self.owner.clone(),
+            },
+            None => EventInterest::Lifecycle,
         };
+        let mut registration = WaitRegistration::new(self.owner.state.clone(), &self.owner.scope);
         poll_fn(|context| {
             // A host waker may run its own code when cloned or dropped.
             let mut waker = Some(context.waker().clone());
@@ -148,30 +152,50 @@ impl ComponentEvents {
             if let Some(result) = read(scope) {
                 return Poll::Ready(Ok(result));
             }
-            let identity = registration.identity.get_or_insert_with(|| Arc::new(()));
-            scope
-                .event_waits
-                .register(identity, &self.owner, topic, &mut waker)?;
+            registration
+                .register(&mut scope.event_waits, &interest, &mut waker)
+                .map_err(MessageError::AsyncWaitLimit)?;
             Poll::Pending
         })
         .await
     }
 }
 
-struct WaitRegistration<'a> {
-    events: &'a ComponentEvents,
+pub(crate) struct WaitRegistration<'a> {
+    state: Weak<Mutex<State>>,
+    scope: &'a str,
     identity: Option<Arc<()>>,
+}
+
+impl<'a> WaitRegistration<'a> {
+    pub(crate) fn new(state: Weak<Mutex<State>>, scope: &'a str) -> Self {
+        Self {
+            state,
+            scope,
+            identity: None,
+        }
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        waits: &mut EventWaits,
+        interest: &EventInterest,
+        waker: &mut Option<Waker>,
+    ) -> Result<(), usize> {
+        let identity = self.identity.get_or_insert_with(|| Arc::new(()));
+        waits.register(identity, interest, waker)
+    }
 }
 
 impl Drop for WaitRegistration<'_> {
     fn drop(&mut self) {
         if let Some(identity) = &self.identity
-            && let Some(state) = self.events.owner.state.upgrade()
+            && let Some(state) = self.state.upgrade()
         {
             let removed = state
                 .lock()
                 .expect("kernel state")
-                .remove_event_wait(&self.events.owner.scope, identity);
+                .remove_event_wait(self.scope, identity);
             drop(removed);
         }
     }
@@ -370,9 +394,14 @@ impl Error for MessageError {}
 
 struct EventWaiter {
     identity: Arc<()>,
-    owner: Arc<TaskOwner>,
-    topic: Option<TopicId>,
+    interest: EventInterest,
     waker: Waker,
+}
+
+#[derive(Clone)]
+pub(crate) enum EventInterest {
+    Lifecycle,
+    Topic { id: TopicId, owner: Arc<TaskOwner> },
 }
 
 pub(crate) struct EventWaits {
@@ -395,10 +424,9 @@ impl EventWaits {
     fn register(
         &mut self,
         identity: &Arc<()>,
-        owner: &Arc<TaskOwner>,
-        topic: Option<TopicId>,
+        interest: &EventInterest,
         waker: &mut Option<Waker>,
-    ) -> Result<(), MessageError> {
+    ) -> Result<(), usize> {
         if let Some(current) = self
             .waiting
             .iter_mut()
@@ -410,12 +438,11 @@ impl EventWaits {
             ));
         } else {
             if self.waiting.len() == self.limit {
-                return Err(MessageError::AsyncWaitLimit(self.limit));
+                return Err(self.limit);
             }
             self.waiting.push(EventWaiter {
                 identity: identity.clone(),
-                owner: owner.clone(),
-                topic,
+                interest: interest.clone(),
                 waker: waker.take().expect("poll waker"),
             });
         }
@@ -433,7 +460,9 @@ impl EventWaits {
     fn wake_topic(&mut self, topic: TopicId, wakes: &mut WakeBatch) {
         wakes.0.extend(
             self.waiting
-                .extract_if(.., |entry| entry.topic == Some(topic))
+                .extract_if(.., |entry| {
+                    matches!(&entry.interest, EventInterest::Topic { id, .. } if *id == topic)
+                })
                 .map(|entry| entry.waker),
         );
     }
@@ -441,8 +470,9 @@ impl EventWaits {
     pub(crate) fn wake_revision(&mut self, wakes: &mut WakeBatch) {
         wakes.0.extend(
             self.waiting
-                .extract_if(.., |entry| {
-                    entry.topic.is_none() || entry.owner.is_cancelled()
+                .extract_if(.., |entry| match &entry.interest {
+                    EventInterest::Lifecycle => true,
+                    EventInterest::Topic { owner, .. } => owner.is_cancelled(),
                 })
                 .map(|entry| entry.waker),
         );

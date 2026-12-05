@@ -23,7 +23,7 @@ pub use assembly::{
 pub use availability::{AvailabilityError, AvailabilityObservation};
 pub use component_batch::{ComponentBatch, UnregisterError};
 pub use configuration::ComponentSelection;
-pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
+pub use event::{CommitEvent, EventBatch, EventCursor, EventError, EventWaitError, ScopeChange};
 pub use exclusive::{ExclusiveResourceConflict, ExclusiveResourceFailure};
 pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,

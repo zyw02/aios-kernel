@@ -69,6 +69,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K54 | 宿主把计划移除的实例视为已释放资源，或把未发现冲突的预览视为已预留资源 | 预览和实际预留读取同一张占用表，包含私有启动、退役和清理失败尚未解除的占用。实际预留重新检查全部声明 | `preview_reports_exclusive_conflicts_from_start_through_retirement` 和 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
 | K55 | 两个产品的服务地址与修订号相同，或关停后同名重建，导致旧引用操作了另一个实例 | 快照操作校验作用域身份和修订。调用只接纳句柄绑定的当前服务实例，已接纳的调用排空之前保留原作用域 | TLA+ `ScopedBindings` 和 `reopening_one_product_scope_preserves_the_others_bindings_and_rejects_old_authority` |
 | K56 | 宿主分别读取注册表和创建游标，其间发生装配提交，造成漏收生命周期变更 | 在一次状态读取中获取注册表与同一修订的游标。历史溢出后可用相同接口重新建立完整基准 | `registry_subscriptions_pair_full_metadata_with_the_next_lifecycle_change` 和独立 Rust 包装配测试 |
+| K57 | 宿主异步等待漏掉生命周期变更、绕过作用域额度或在同名重建后继续等待 | 等待前在同一状态锁内校验游标、检查历史和登记唤醒。宿主与组件共用额度。关停和取消均清除等待登记 | `host_lifecycle_waits_share_the_scope_quota_with_component_subscriptions` 和 `host_async_events_report_history_gaps_and_stop_at_scope_reopening` |
 
 ## 形式化检查及范围
 

@@ -313,6 +313,11 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
     );
     check_other_products();
 
+    let event_scheduled = Arc::new(Scheduled::default());
+    let event_waker = Waker::from(event_scheduled.clone());
+    let mut event_context = Context::from_waker(&event_waker);
+    let mut publication = std::pin::pin!(kernel.wait_events_async(&mut enhanced_events));
+    assert!(publication.as_mut().poll(&mut event_context).is_pending());
     let notify = {
         let mut readiness = readiness.lock().unwrap();
         readiness.ready = true;
@@ -320,6 +325,7 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
     };
     notify.wake();
     assert!(scheduled.0.load(Ordering::Relaxed));
+    assert!(!event_scheduled.0.load(Ordering::Relaxed));
     let Poll::Ready(Ok(report)) = recovery.as_mut().poll(&mut context) else {
         panic!("the recovered product should publish after readiness");
     };
@@ -343,9 +349,10 @@ fn enhanced_recovers_asynchronously_while_standard_and_compact_keep_serving() {
             expanded_source::RECOVERY_NAME
         ))
     );
+    assert!(event_scheduled.0.load(Ordering::Relaxed));
     assert!(matches!(
-        kernel.poll_events(&mut enhanced_events),
-        Ok(EventBatch::Events(events)) if matches!(events.as_slice(), [event]
+        publication.as_mut().poll(&mut event_context),
+        Poll::Ready(Ok(EventBatch::Events(events))) if matches!(events.as_slice(), [event]
             if event.revision == 3 && event.change == ScopeChange::Assembly)
     ));
     check_other_products();
