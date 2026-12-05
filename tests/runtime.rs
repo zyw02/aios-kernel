@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitError, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError,
-    ScopeChange, ScopeClosure, Service, ServiceId, Suspension, SuspensionReason,
+    CallError, CommitError, ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError,
+    ReconcileError, ScopeChange, ScopeClosure, ScopePhase, Service, ServiceId, StaleRegistry,
+    Suspension, SuspensionReason,
 };
 
 struct Store;
@@ -281,6 +282,7 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
         .register(
             Manifest::new("view")
                 .requires::<Store>(1)
+                .requires::<Health>(0)
                 .provides::<View>(0),
             |ctx| ctx.publish::<View>(Box::new(17)),
         )
@@ -289,7 +291,9 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
         .register(Manifest::new("consumer").requires::<View>(0), |_| Ok(()))
         .unwrap();
     builder
-        .register(Manifest::new("independent"), |_| Ok(()))
+        .register(Manifest::new("independent").provides::<Health>(0), |ctx| {
+            ctx.publish::<Health>(Box::new(true))
+        })
         .unwrap();
     let kernel = builder.build();
     let configured = ["consumer", "independent", "view", "store"];
@@ -318,6 +322,12 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
         ]
     );
     assert_eq!(kernel.status("scope").components, ["independent"]);
+    let registry = kernel.registry("scope").unwrap();
+    assert_eq!(registry.revision(), 3);
+    assert_eq!(registry.services.len(), 1);
+    assert_eq!(registry.services[0].binding.service, Health::ID);
+    assert!(registry.services[0].binding.consumers.is_empty());
+    assert_eq!(registry.components[0].activation_revision, 1);
     assert_eq!(stale_view.call(|value, _| *value), Err(CallError::Retired));
 
     let unchanged = kernel
@@ -363,6 +373,7 @@ fn observed_dependency_loss_revokes_callers_before_a_failing_replacement() {
     kernel
         .commit(kernel.prepare("scope", &original).unwrap())
         .unwrap();
+    let before_fault = kernel.registry("scope").unwrap();
     let stale = kernel.prepare("scope", &original).unwrap();
     let view = kernel.service::<View>("scope").unwrap();
     let health = kernel.service::<Health>("scope").unwrap();
@@ -399,6 +410,33 @@ fn observed_dependency_loss_revokes_callers_before_a_failing_replacement() {
             .unwrap()
     );
     assert_eq!(kernel.status("scope").components, ["health"]);
+    let fault = kernel.registry("scope").unwrap();
+    assert_eq!(fault.revision(), 2);
+    assert_eq!(
+        fault
+            .components
+            .iter()
+            .map(|entry| (entry.component, entry.state))
+            .collect::<Vec<_>>(),
+        [
+            ("health", ComponentState::Active),
+            ("store", ComponentState::Withdrawn),
+            ("view", ComponentState::Withdrawn),
+        ]
+    );
+    assert_eq!(
+        fault
+            .services
+            .iter()
+            .map(|entry| (entry.binding.service, entry.available))
+            .collect::<Vec<_>>(),
+        [(Health::ID, true), (Store::ID, false), (View::ID, false)]
+    );
+    assert!(matches!(
+        kernel.service_at::<Store>(&before_fault),
+        Err(StaleRegistry)
+    ));
+    assert!(kernel.service_at::<Store>(&fault).unwrap().is_none());
     assert_eq!(
         kernel.commit(stale),
         Err(CommitError::Stale {
@@ -420,6 +458,78 @@ fn observed_dependency_loss_revokes_callers_before_a_failing_replacement() {
         events[0].change,
         ScopeChange::Withdrawal(vec!["store", "view"])
     );
+}
+
+#[test]
+fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "old", "old");
+    builder
+        .register(Manifest::new("new").provides::<Store>(2), |ctx| {
+            ctx.publish::<Store>(Box::new("new".into()))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.catalog().manifest("new").unwrap().exports[0].minor(),
+        2
+    );
+    let candidate = kernel.prepare("main", &["old"]).unwrap();
+    assert!(kernel.registry("main").is_none());
+    kernel.commit(candidate).unwrap();
+    let before = kernel.registry("main").unwrap();
+
+    let candidate = kernel.prepare("main", &["new"]).unwrap();
+    let current = kernel.registry("main").unwrap();
+    assert_eq!(current.revision(), 1);
+    assert_eq!(current.scope(), "main");
+    assert_eq!(current.services[0].binding.provider, "old");
+    let handle = kernel.service_at::<Store>(&current).unwrap().unwrap();
+    assert_eq!(handle.call(|text, _| text.clone()), Ok("old".into()));
+    kernel.commit(candidate).unwrap();
+
+    let current = kernel.registry("main").unwrap();
+    assert_eq!(current.revision(), 2);
+    assert_eq!(current.services[0].binding.provider, "new");
+    assert_eq!(current.services[0].binding.offered_minor, 2);
+    assert!(matches!(
+        kernel.service_at::<Store>(&before),
+        Err(StaleRegistry)
+    ));
+    assert_eq!(handle.call(|text, _| text.clone()), Err(CallError::Retired));
+    assert_eq!(
+        kernel
+            .service_at::<Store>(&current)
+            .unwrap()
+            .unwrap()
+            .call(|text, _| text.clone()),
+        Ok("new".into())
+    );
+
+    assert!(matches!(
+        kernel.close_scope("main"),
+        ScopeClosure::Draining { .. }
+    ));
+    let closing = kernel.registry("main").unwrap();
+    assert_eq!(closing.phase, ScopePhase::Closing);
+    assert!(closing.services.is_empty());
+    assert!(matches!(
+        kernel.service_at::<Store>(&current),
+        Err(StaleRegistry)
+    ));
+    assert_eq!(
+        kernel.collect_retired(Duration::ZERO).closed_scopes[0].scope,
+        "main"
+    );
+    assert!(kernel.registry("main").is_none());
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["old"]).unwrap()),
+        Ok(1)
+    );
+    assert!(matches!(
+        kernel.service_at::<Store>(&before),
+        Err(StaleRegistry)
+    ));
 }
 
 #[test]

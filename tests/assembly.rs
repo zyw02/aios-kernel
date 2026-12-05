@@ -1,4 +1,4 @@
-use aios_kernel::{AssemblyError, Catalog, Manifest, Service, ServiceId};
+use aios_kernel::{AssemblyError, Catalog, Manifest, Service, ServiceConsumer, ServiceId};
 
 struct Store;
 impl Service for Store {
@@ -47,6 +47,26 @@ fn plan_orders_transitive_dependencies_independently_of_selection_order() {
     ] {
         let plan = catalog.plan(&selected).unwrap();
         assert_eq!(plan.startup_order(), &["store", "index", "consumer"]);
+        let bindings: Vec<_> = plan.bindings().collect();
+        assert_eq!(bindings[0].service, Index::ID);
+        assert_eq!(bindings[0].provider, "index");
+        assert_eq!(
+            bindings[0].consumers,
+            [ServiceConsumer {
+                component: "consumer",
+                required_minor: 0
+            }]
+        );
+        assert_eq!(bindings[1].service, Store::ID);
+        assert_eq!(bindings[1].provider, "store");
+        assert_eq!(bindings[1].offered_minor, 2);
+        assert_eq!(
+            bindings[1].consumers,
+            [ServiceConsumer {
+                component: "index",
+                required_minor: 1
+            }]
+        );
     }
 }
 
@@ -55,7 +75,6 @@ fn plan_reports_missing_and_incompatible_dependencies() {
     let catalog = catalog([
         Manifest::new("consumer").requires::<Store>(1),
         Manifest::new("old").provides::<Store>(0),
-        Manifest::new("collision").provides::<NameCollision>(1),
     ]);
 
     assert_eq!(
@@ -75,14 +94,34 @@ fn plan_reports_missing_and_incompatible_dependencies() {
             offered_minor: 0,
         }
     );
+}
+
+#[test]
+fn a_service_identity_keeps_one_rust_contract_across_the_catalog() {
+    struct OtherIndex;
+    impl Service for OtherIndex {
+        const ID: ServiceId = Index::ID;
+        type Api = String;
+    }
+
+    let mut catalog = catalog([Manifest::new("consumer").requires::<Store>(1)]);
     assert_eq!(
-        catalog.plan(&["consumer", "collision"]).unwrap_err(),
-        AssemblyError::InterfaceMismatch {
-            component: "consumer",
-            provider: "collision",
+        catalog.register(
+            Manifest::new("colliding")
+                .provides::<Index>(0)
+                .provides::<NameCollision>(1)
+        ),
+        Err(AssemblyError::ServiceContractMismatch {
+            component: "colliding",
+            registered_by: "consumer",
             service: Store::ID,
-        }
+        })
     );
+    assert!(catalog.manifest("colliding").is_none());
+    catalog
+        .register(Manifest::new("another").provides::<OtherIndex>(0))
+        .unwrap();
+    assert_eq!(catalog.manifests().len(), 2);
 }
 
 #[test]

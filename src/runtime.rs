@@ -11,9 +11,10 @@ use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{InstanceId, TaskOwner, TaskPool};
 use crate::{
-    AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, EventBatch, EventCursor,
-    EventError, Manifest, MessageError, Plan, ScopeChange, Service, ServiceHandle, ServiceId,
-    StartContext, StartResult, Suspension, TaskCancellation,
+    AssemblyError, CallError, Catalog, CommitEvent, ComponentEvents, ComponentInstance,
+    ComponentState, EventBatch, EventCursor, EventError, Manifest, MessageError, Plan,
+    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
+    ServiceId, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -188,13 +189,6 @@ impl State {
     }
 }
 
-#[derive(Eq, PartialEq)]
-enum ScopePhase {
-    Open,
-    Closing,
-    Purging,
-}
-
 pub(crate) struct Scope {
     identity: Arc<()>,
     phase: ScopePhase,
@@ -304,6 +298,53 @@ impl Scope {
         }
     }
 
+    fn registry(&self, name: &str) -> Option<RegistrySnapshot> {
+        let revision = self.revision();
+        if revision == 0 {
+            return None;
+        }
+        let (components, services) = self.active.as_ref().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |generation| {
+                let activity = generation.gate.state.lock().expect("call gate");
+                let components = generation
+                    .plan
+                    .startup_order()
+                    .iter()
+                    .map(|&component| {
+                        let state = if activity.withdrawn.contains(component) {
+                            ComponentState::Withdrawn
+                        } else {
+                            ComponentState::Active
+                        };
+                        ComponentInstance {
+                            component,
+                            activation_revision: generation.owners[component].id.revision,
+                            state,
+                        }
+                    })
+                    .collect();
+                let services = generation
+                    .plan
+                    .bindings()
+                    .map(|binding| RegisteredService {
+                        binding: binding.clone(),
+                        available: !activity.withdrawn.contains(binding.provider),
+                    })
+                    .collect();
+                (components, services)
+            },
+        );
+        Some(RegistrySnapshot {
+            scope: name.to_owned(),
+            revision,
+            incarnation: Arc::downgrade(&self.identity),
+            phase: self.phase,
+            components,
+            services,
+        })
+    }
+
     fn record(&mut self, event: CommitEvent, capacity: usize) {
         if self.events.len() == capacity {
             self.events.pop_front();
@@ -385,6 +426,11 @@ impl Scope {
 }
 
 impl Kernel {
+    /// The registered contracts available for planning native assemblies.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
     pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
         self.catalog.plan(selected)
     }
@@ -659,6 +705,16 @@ impl Kernel {
             .map_or_else(ScopeStatus::default, Scope::status)
     }
 
+    /// Inspect providers, consumers, and component state in a committed scope.
+    pub fn registry(&self, scope: &str) -> Option<RegistrySnapshot> {
+        self.state
+            .lock()
+            .expect("kernel state")
+            .scopes
+            .get(scope)?
+            .registry(scope)
+    }
+
     /// Revoke the current scope and begin draining its work. Use
     /// `collect_retired` to finish reclamation and free the scope's slot.
     pub fn close_scope(&self, name: &str) -> ScopeClosure {
@@ -729,6 +785,36 @@ impl Kernel {
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
         let state = self.state.lock().expect("kernel state");
         let generation = state.scopes.get(scope)?.active.as_ref()?;
+        self.service_handle::<S>(scope, generation)
+    }
+
+    /// Acquire a service from the assembly inspected by the caller. If the
+    /// scope has changed, take a fresh registry before retrying the lookup.
+    pub fn service_at<S: Service>(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<Option<ServiceHandle<S>>, StaleRegistry> {
+        let state = self.state.lock().expect("kernel state");
+        let scope = state.scopes.get(&snapshot.scope).ok_or(StaleRegistry)?;
+        if scope.phase != ScopePhase::Open
+            || scope.revision() != snapshot.revision
+            || !snapshot
+                .incarnation
+                .ptr_eq(&Arc::downgrade(&scope.identity))
+        {
+            return Err(StaleRegistry);
+        }
+        Ok(scope
+            .active
+            .as_ref()
+            .and_then(|generation| self.service_handle::<S>(&snapshot.scope, generation)))
+    }
+
+    fn service_handle<S: Service>(
+        &self,
+        scope: &str,
+        generation: &Generation,
+    ) -> Option<ServiceHandle<S>> {
         let expected = generation.bindings.get(&S::ID)?;
         let binding = expected.upgrade()?;
         (binding.matches::<S>() && generation.provider_available(binding.component()).is_ok()).then(

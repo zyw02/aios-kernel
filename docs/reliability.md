@@ -13,7 +13,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 | 编号 | 失效模式与影响 | 内核要求 | 当前验证证据 |
 | --- | --- | --- | --- |
-| K01 | 选中的服务版本或类型错误，消费者启动后调用错误实现 | 运行任何组件前校验接口身份、版本、唯一提供者与依赖图 | `tests/assembly.rs` 的缺失、版本冲突、接口碰撞和环检测 |
+| K01 | 选中的服务版本或类型错误，消费者启动后调用错误实现 | 注册时固定服务标识的 Rust 契约。运行任何组件前校验版本、唯一提供者与依赖图 | `tests/assembly.rs` 的缺失、版本冲突、契约碰撞和环检测 |
 | K02 | 候选组件启动失败，部分新服务对外可见或旧组合中断 | 候选服务保持私有，失败后逆序清理登记资源，旧配置保持有效 | `failed_candidate_disposes_owned_effects_and_preserves_active_assembly` |
 | K03 | 过期候选覆盖已提交配置 | 提交消耗准备结果，校验内核身份和基准修订 | TLA+ `CurrentBaseOnly`，Rust 并发边界用例和提交二次使用的编译失败检查 |
 | K04 | 组件撤下后，旧句柄继续启动调用，或者正常切换导致在途调用失去原有依赖 | 停止接纳新工作，已经接纳的调用持有原修订对应的依赖。宿主报告故障后的调用准入另见 K09 | TLA+ `AdmissionUsesCurrent`，Rust 跨切换调用测试及服务借用逃逸的编译失败检查 |
@@ -29,6 +29,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K14 | 被挤出的消息在内核锁内运行析构，重入事件总线时死锁 | 先完成队列更新并释放内核锁，再释放消息 | `evicted_message_payloads_are_dropped_outside_the_kernel_lock` |
 | K15 | 并行准备耗尽资源，或启动失败后的清理尚未完成便接受更多候选 | 启动前按内核及作用域取得候选名额。提交或私有清理完成后归还 | `capacity_counts_startup_until_candidate_cleanup_finishes` |
 | K16 | 作用域关闭后仍接收新工作，或同名重建时旧权限与历史被沿用 | 先撤销准入，等待候选与退役工作结束。完成消息释放后归还作用域名额 | `closing_a_scope_stops_preparation_at_the_next_start_boundary`、`close_revokes_active_services_even_with_a_full_retirement_backlog`、`reopening_a_scope_starts_new_history_and_rejects_previous_authority` 及跨作用域回收用例 |
+| K17 | 宿主根据旧服务版本选择能力，查询时却获得新版本或同名作用域的服务 | 原子读取当前绑定，并在按快照获取服务时同时校验作用域身份、修订和准入状态 | `registry_lookup_uses_the_inspected_revision_and_scope_incarnation` 及依赖失效、恢复用例 |
 
 ## 形式化检查及范围
 

@@ -50,8 +50,12 @@ impl Export {
         Self(Contract::of::<S>(minor))
     }
 
-    pub(crate) fn id(self) -> ServiceId {
+    pub fn id(self) -> ServiceId {
         self.0.id
+    }
+
+    pub fn minor(self) -> u16 {
+        self.0.minor
     }
 
     pub(crate) fn matches<S: Service>(self) -> bool {
@@ -66,6 +70,14 @@ pub struct Import(Contract);
 impl Import {
     pub fn of<S: Service>(minimum_minor: u16) -> Self {
         Self(Contract::of::<S>(minimum_minor))
+    }
+
+    pub fn id(self) -> ServiceId {
+        self.0.id
+    }
+
+    pub fn minimum_minor(self) -> u16 {
+        self.0.minor
     }
 
     pub(crate) fn matches<S: Service>(self) -> bool {
@@ -125,6 +137,7 @@ impl Manifest {
 #[derive(Default)]
 pub struct Catalog {
     manifests: BTreeMap<&'static str, Manifest>,
+    services: BTreeMap<ServiceId, (TypeId, &'static str)>,
     topics: BTreeMap<TopicId, TypeId>,
 }
 
@@ -136,6 +149,27 @@ impl Catalog {
     pub fn register(&mut self, manifest: Manifest) -> Result<(), AssemblyError> {
         if self.manifests.contains_key(manifest.id) {
             return Err(AssemblyError::DuplicateComponent(manifest.id));
+        }
+        let mut services = BTreeMap::new();
+        for contract in manifest
+            .exports
+            .iter()
+            .map(|export| export.0)
+            .chain(manifest.imports.iter().map(|import| import.0))
+        {
+            if let Some(&(marker, registered_by)) = self
+                .services
+                .get(&contract.id)
+                .or_else(|| services.get(&contract.id))
+                && marker != contract.marker
+            {
+                return Err(AssemblyError::ServiceContractMismatch {
+                    service: contract.id,
+                    registered_by,
+                    component: manifest.id,
+                });
+            }
+            services.insert(contract.id, (contract.marker, manifest.id));
         }
         let mut topics = BTreeMap::new();
         for contract in manifest.emits.iter().chain(&manifest.observes) {
@@ -150,13 +184,20 @@ impl Catalog {
             }
             topics.insert(id, contract.marker);
         }
+        for (id, declaration) in services {
+            self.services.entry(id).or_insert(declaration);
+        }
         self.topics.extend(topics);
         self.manifests.insert(manifest.id, manifest);
         Ok(())
     }
 
-    pub(crate) fn manifest(&self, id: &str) -> Option<&Manifest> {
+    pub fn manifest(&self, id: &str) -> Option<&Manifest> {
         self.manifests.get(id)
+    }
+
+    pub fn manifests(&self) -> impl ExactSizeIterator<Item = &Manifest> {
+        self.manifests.values()
     }
 
     /// Resolve one scope's selected components without executing component code.
@@ -171,13 +212,19 @@ impl Catalog {
             }
         }
 
-        let mut providers = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
         for (&component, manifest) in &manifests {
             for Export(contract) in &manifest.exports {
-                if let Some((other, _)) = providers.insert(contract.id, (component, contract)) {
+                let binding = ServiceBinding {
+                    service: contract.id,
+                    provider: component,
+                    offered_minor: contract.minor,
+                    consumers: Vec::new(),
+                };
+                if let Some(other) = bindings.insert(contract.id, binding) {
                     return Err(AssemblyError::ConflictingProviders {
                         service: contract.id,
-                        first: other,
+                        first: other.provider,
                         second: component,
                     });
                 }
@@ -188,30 +235,24 @@ impl Catalog {
         for (&component, manifest) in &manifests {
             let mut upstream = BTreeSet::new();
             for Import(required) in &manifest.imports {
-                let &(provider, offered) =
-                    providers
-                        .get(&required.id)
+                let binding =
+                    bindings
+                        .get_mut(&required.id)
                         .ok_or(AssemblyError::MissingService {
                             component,
                             service: required.id,
                         })?;
-                if offered.marker != required.marker {
-                    return Err(AssemblyError::InterfaceMismatch {
-                        component,
-                        provider,
-                        service: required.id,
-                    });
-                }
-                if offered.minor < required.minor {
+                if binding.offered_minor < required.minor {
                     return Err(AssemblyError::VersionMismatch {
                         component,
-                        provider,
+                        provider: binding.provider,
                         service: required.id,
                         required_minor: required.minor,
-                        offered_minor: offered.minor,
+                        offered_minor: binding.offered_minor,
                     });
                 }
-                upstream.insert(provider);
+                binding.record_consumer(component, required.minor);
+                upstream.insert(binding.provider);
             }
             dependencies.insert(component, upstream);
         }
@@ -220,7 +261,40 @@ impl Catalog {
         Ok(Plan {
             ordered,
             dependencies,
+            bindings: bindings.into_values().collect(),
         })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceConsumer {
+    pub component: &'static str,
+    pub required_minor: u16,
+}
+
+/// A resolved service contract and its declared consumers in one assembly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceBinding {
+    pub service: ServiceId,
+    pub provider: &'static str,
+    pub offered_minor: u16,
+    pub consumers: Vec<ServiceConsumer>,
+}
+
+impl ServiceBinding {
+    fn record_consumer(&mut self, component: &'static str, required_minor: u16) {
+        if let Some(last) = self
+            .consumers
+            .last_mut()
+            .filter(|last| last.component == component)
+        {
+            last.required_minor = last.required_minor.max(required_minor);
+        } else {
+            self.consumers.push(ServiceConsumer {
+                component,
+                required_minor,
+            });
+        }
     }
 }
 
@@ -228,11 +302,16 @@ impl Catalog {
 pub struct Plan {
     ordered: Vec<&'static str>,
     dependencies: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    bindings: Vec<ServiceBinding>,
 }
 
 impl Plan {
     pub fn startup_order(&self) -> &[&'static str] {
         &self.ordered
+    }
+
+    pub fn bindings(&self) -> impl ExactSizeIterator<Item = &ServiceBinding> {
+        self.bindings.iter()
     }
 
     pub(crate) fn dependencies(&self, component: &str) -> Option<&BTreeSet<&'static str>> {
@@ -260,6 +339,12 @@ impl Plan {
             .retain(|component| !blocked.contains(component));
         self.dependencies
             .retain(|component, _| !blocked.contains(component));
+        self.bindings.retain_mut(|binding| {
+            binding
+                .consumers
+                .retain(|consumer| !blocked.contains(consumer.component));
+            !blocked.contains(binding.provider)
+        });
         (self, suspended)
     }
 
@@ -350,6 +435,11 @@ fn order(
 #[derive(Debug, Eq, PartialEq)]
 pub enum AssemblyError {
     DuplicateComponent(&'static str),
+    ServiceContractMismatch {
+        service: ServiceId,
+        registered_by: &'static str,
+        component: &'static str,
+    },
     TopicMismatch(TopicId),
     UnknownComponent(String),
     DuplicateSelection(&'static str),
@@ -360,11 +450,6 @@ pub enum AssemblyError {
     },
     MissingService {
         component: &'static str,
-        service: ServiceId,
-    },
-    InterfaceMismatch {
-        component: &'static str,
-        provider: &'static str,
         service: ServiceId,
     },
     VersionMismatch {
@@ -381,6 +466,14 @@ impl fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateComponent(id) => write!(f, "component {id} is already registered"),
+            Self::ServiceContractMismatch {
+                service,
+                registered_by,
+                component,
+            } => write!(
+                f,
+                "{component} declares a different Rust contract for {service} than {registered_by}"
+            ),
             Self::TopicMismatch(id) => write!(f, "different Rust contracts for topic {id}"),
             Self::UnknownComponent(id) => write!(f, "component {id} is not registered"),
             Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
@@ -395,16 +488,6 @@ impl fmt::Display for AssemblyError {
                 write!(
                     f,
                     "component {component} requires {service}, with no selected provider"
-                )
-            }
-            Self::InterfaceMismatch {
-                component,
-                provider,
-                service,
-            } => {
-                write!(
-                    f,
-                    "{component} and {provider} use different Rust contracts for {service}"
                 )
             }
             Self::VersionMismatch {

@@ -4,19 +4,24 @@
 mod assembly;
 mod event;
 mod message;
+mod registry;
 mod resource;
 mod runtime;
 mod service;
 mod task;
 
 pub use assembly::{
-    AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceId, Suspension,
-    SuspensionReason,
+    AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceBinding,
+    ServiceConsumer, ServiceId, Suspension, SuspensionReason,
 };
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError, ScopeChange};
 pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,
     MessageSubscription, Topic, TopicContract, TopicId,
+};
+pub use registry::{
+    ComponentInstance, ComponentState, RegisteredService, RegistrySnapshot, ScopePhase,
+    StaleRegistry,
 };
 pub use runtime::{
     CleanupFailure, ClosedScope, CommitError, Kernel, KernelBuilder, PendingRetirement,
