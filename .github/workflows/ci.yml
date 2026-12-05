@@ -31,3 +31,13 @@ jobs:
         run: |
           cargo +1.98.1 run --locked --example native_profiles
           cargo +1.98.1 run --locked --example native_profiles --features example-expanded
+
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Model-check assembly lifecycle
+        run: sh verification/check.sh
