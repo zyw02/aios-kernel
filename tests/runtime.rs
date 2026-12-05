@@ -3219,6 +3219,223 @@ fn product_scope_limits_apply_only_to_their_scope_and_survive_an_aborted_prepare
 }
 
 #[test]
+fn instance_limits_charge_reservations_and_draining_instances_once() {
+    let (entered, cleanup_started) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Arc::new(Mutex::new(release));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let mut builder = KernelBuilder::new();
+    builder.kernel_instance_limit(NonZeroUsize::new(3).unwrap());
+    builder
+        .register(Manifest::new("old").provides::<Store>(1), move |ctx| {
+            let entered = entered.clone();
+            let release = release.clone();
+            ctx.defer(move |_| {
+                entered.send(())?;
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            });
+            ctx.publish::<Store>(Box::new("old value".into()))
+        })
+        .unwrap();
+    let replacement_starts = starts.clone();
+    builder
+        .register(
+            Manifest::new("replacement").provides::<Store>(1),
+            move |ctx| {
+                replacement_starts.fetch_add(1, Ordering::Relaxed);
+                ctx.publish::<Store>(Box::new("new value".into()))
+            },
+        )
+        .unwrap();
+    let extra_starts = starts.clone();
+    builder
+        .register(Manifest::new("extra"), move |_| {
+            extra_starts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    register_store(&mut builder, "other-store", "independent");
+
+    let kernel = Arc::new(builder.build());
+    kernel
+        .open_scope(
+            "compact",
+            ScopeLimits {
+                component_instances: NonZeroUsize::new(2),
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    let selected = ["old"];
+    kernel
+        .commit(kernel.prepare("compact", &selected).unwrap())
+        .unwrap();
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        1
+    );
+    assert!(matches!(
+        kernel.prepare("compact", &["replacement", "extra"]),
+        Err(PrepareError::ScopeInstanceLimit { scope, limit: 2, requested: 2 })
+            if scope == "compact"
+    ));
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+
+    let private = kernel.prepare("compact", &["old", "extra"]).unwrap();
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        2
+    );
+    assert!(matches!(
+        kernel.prepare("compact", &["replacement"]),
+        Err(PrepareError::ScopeInstanceLimit {
+            limit: 2,
+            requested: 1,
+            ..
+        })
+    ));
+    kernel
+        .commit(kernel.prepare("full", &["other-store"]).unwrap())
+        .unwrap();
+    let with_extra = ["other-store", "extra"];
+    assert!(matches!(
+        kernel.prepare("full", &with_extra),
+        Err(PrepareError::KernelInstanceLimit {
+            limit: 3,
+            requested: 1
+        })
+    ));
+    assert_eq!(kernel.scope_usage("full").unwrap().component_instances, 1);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    // An unchanged candidate only holds an additional reference to the instance.
+    drop(kernel.prepare("full", &["other-store"]).unwrap());
+    drop(private);
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        1
+    );
+
+    let old = kernel.service::<Store>("compact").unwrap();
+    let mut call = Box::pin(old.call_async(|_, _| Box::pin(pending::<()>())));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    kernel
+        .commit(kernel.prepare("compact", &["replacement"]).unwrap())
+        .unwrap();
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        2
+    );
+    let report = kernel
+        .collect_scope_retired("compact", Duration::ZERO)
+        .unwrap();
+    assert_eq!(report.pending_retirements[0].active_calls, 1);
+    assert!(matches!(
+        kernel.prepare("full", &with_extra),
+        Err(PrepareError::KernelInstanceLimit {
+            limit: 3,
+            requested: 1
+        })
+    ));
+    drop(call);
+
+    let collecting = kernel.clone();
+    let cleanup = std::thread::spawn(move || {
+        collecting
+            .collect_scope_retired("compact", Duration::ZERO)
+            .unwrap()
+    });
+    cleanup_started
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        2
+    );
+    assert!(matches!(
+        kernel.prepare("full", &with_extra),
+        Err(PrepareError::KernelInstanceLimit {
+            limit: 3,
+            requested: 1
+        })
+    ));
+    resume.send(()).unwrap();
+    let report = cleanup.join().unwrap();
+    assert_eq!(report.pending, 0);
+    assert!(report.cleaned[0].failures.is_empty());
+    assert_eq!(
+        kernel.scope_usage("compact").unwrap().component_instances,
+        1
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    kernel
+        .commit(kernel.prepare("full", &with_extra).unwrap())
+        .unwrap();
+    assert_eq!(kernel.scope_usage("full").unwrap().component_instances, 2);
+}
+
+#[test]
+fn startup_failure_releases_unused_instance_reservations_and_cleaned_instances() {
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let observed_cleanup = cleaned.clone();
+    let mut builder = KernelBuilder::new();
+    let limit = NonZeroUsize::new(3).unwrap();
+    builder
+        .scope_instance_limit(limit)
+        .kernel_instance_limit(limit);
+    register_store(&mut builder, "provider", "value");
+    builder
+        .register(
+            Manifest::new("broken")
+                .requires::<Store>(1)
+                .provides::<View>(1),
+            move |ctx| {
+                let observed_cleanup = observed_cleanup.clone();
+                ctx.defer(move |_| {
+                    observed_cleanup.store(true, Ordering::Relaxed);
+                    Err("broken component cleanup failed".into())
+                });
+                Err("startup failed".into())
+            },
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("consumer").requires::<View>(1), |_| {
+            panic!("a consumer of a failed component must not start");
+        })
+        .unwrap();
+    builder
+        .register(Manifest::new("idle-a"), |_| Ok(()))
+        .unwrap();
+    builder
+        .register(Manifest::new("idle-b"), |_| Ok(()))
+        .unwrap();
+    let kernel = builder.build();
+    assert!(matches!(
+        kernel.prepare("device", &["provider", "broken", "consumer"]),
+        Err(PrepareError::Component { id: "broken", cleanup, .. }) if cleanup.len() == 1
+    ));
+    assert!(cleaned.load(Ordering::Relaxed));
+    let healthy = kernel
+        .prepare("device", &["provider", "idle-a", "idle-b"])
+        .unwrap();
+    assert_eq!(
+        kernel.scope_limits("device").unwrap().component_instances,
+        Some(limit)
+    );
+    assert_eq!(kernel.scope_usage("device").unwrap().component_instances, 3);
+    drop(healthy);
+    assert!(kernel.scope_usage("device").is_none());
+}
+
+#[test]
 fn scope_retirement_excludes_other_ready_or_running_cleanups() {
     let timeout = Duration::from_secs(5);
     let (entered, ready) = mpsc::channel();

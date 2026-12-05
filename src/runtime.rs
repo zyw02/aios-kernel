@@ -12,7 +12,7 @@ use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
-use crate::quota::{Permit, Quota, ScopeLimits};
+use crate::quota::{InstancePermits, Permit, Quota, ScopeLimits};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
 use crate::task::{
@@ -74,6 +74,7 @@ pub struct KernelBuilder {
     default_scope_limits: ScopeLimits,
     kernel_call_limit: Option<NonZeroUsize>,
     kernel_task_limit: Option<NonZeroUsize>,
+    kernel_instance_limit: Option<NonZeroUsize>,
     async_task_executor: Option<Arc<AsyncTaskExecutor>>,
     scope_limit: Option<NonZeroUsize>,
     preparation_limit: Option<NonZeroUsize>,
@@ -156,6 +157,18 @@ impl KernelBuilder {
         self
     }
 
+    /// Limit reserved and live component instances in implicitly opened scopes.
+    pub fn scope_instance_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.default_scope_limits.component_instances = Some(limit);
+        self
+    }
+
+    /// Limit reserved and live component instances across all product scopes.
+    pub fn kernel_instance_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
+        self.kernel_instance_limit = Some(limit);
+        self
+    }
+
     /// Maximum number of assemblies waiting for cleanup per scope. Defaults to 8.
     pub fn retirement_limit(&mut self, limit: NonZeroUsize) -> &mut Self {
         self.default_scope_limits.retired_assemblies = limit;
@@ -197,6 +210,7 @@ impl KernelBuilder {
             components: RwLock::new(Arc::new(self.components)),
             identity: Arc::new(()),
             exclusive: ExclusiveResources::default(),
+            instance_quota: self.kernel_instance_limit.map(Quota::new),
             scope_limit: self.scope_limit.map_or(256, NonZeroUsize::get),
             preparation_limit: self.preparation_limit.map_or(32, NonZeroUsize::get),
             state: Arc::new(Mutex::new(State {
@@ -217,6 +231,7 @@ pub struct Kernel {
     components: RwLock<Arc<ComponentBatch>>,
     identity: Arc<()>,
     exclusive: ExclusiveResources,
+    instance_quota: Option<Arc<Quota>>,
     scope_limit: usize,
     preparation_limit: usize,
     state: Arc<Mutex<State>>,
@@ -342,6 +357,7 @@ pub(crate) struct Scope {
     preparing_components: BTreeMap<&'static str, usize>,
     task_pool: Arc<TaskPool>,
     call_quota: Option<Arc<Quota>>,
+    instance_quota: Arc<Quota>,
     pub(crate) messages: Messages,
     pub(crate) event_waits: EventWaits,
 }
@@ -373,6 +389,7 @@ impl Scope {
                 async_task_executor,
             )),
             call_quota: limits.concurrent_calls.map(Quota::new),
+            instance_quota: Quota::new(limits.component_instances.unwrap_or(NonZeroUsize::MAX)),
             messages: Messages::new(MessageLimits {
                 per_topic: limits.messages_per_topic.get(),
                 per_scope: limits.message_history.get(),
@@ -464,6 +481,7 @@ impl Scope {
             availability,
             resources,
             task_pool: self.task_pool.clone(),
+            instance_quota: self.instance_quota.clone(),
             permit,
         }
     }
@@ -570,6 +588,7 @@ impl Scope {
             retirements: self.retired.len(),
             in_flight_calls,
             managed_tasks: self.task_pool.in_use(),
+            component_instances: self.instance_quota.in_use(),
             lifecycle_events: self.events.len(),
             topic_messages: self.messages.retained_messages(),
             accounted_payload_bytes: self.messages.accounted_payload_bytes(),
@@ -1282,6 +1301,28 @@ impl Kernel {
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
         preparation.check_current()?;
+        let requested = plan.startup_order().len() - preparation.resources.len();
+        let local = preparation
+            .instance_quota
+            .acquire_units(requested, |limit| PrepareError::ScopeInstanceLimit {
+                scope: scope.to_owned(),
+                limit,
+                requested,
+            })?;
+        let global = self
+            .instance_quota
+            .as_ref()
+            .map(|quota| {
+                quota.acquire_units(requested, |limit| PrepareError::KernelInstanceLimit {
+                    limit,
+                    requested,
+                })
+            })
+            .transpose()?;
+        let mut instances = InstancePermits {
+            scope: local,
+            kernel: global,
+        };
         let requests: Vec<_> = plan
             .startup_order()
             .iter()
@@ -1338,9 +1379,13 @@ impl Kernel {
                 }
                 Ok(())
             });
-            preparation
-                .resources
-                .start(component, events.owner, configuration, lease);
+            preparation.resources.start(
+                component,
+                events.owner,
+                configuration,
+                lease,
+                instances.take_one(),
+            );
             if let Err(reason) = result {
                 drop(tasks);
                 return Err(PrepareError::Component {
@@ -1925,6 +1970,7 @@ struct Preparation {
     availability: AvailabilityBasis,
     resources: Resources,
     task_pool: Arc<TaskPool>,
+    instance_quota: Arc<Quota>,
     permit: PreparationPermit,
 }
 
@@ -2295,6 +2341,8 @@ pub struct ScopeUsage {
     pub in_flight_calls: usize,
     /// Reserved and running tasks, including private and retiring tasks.
     pub managed_tasks: usize,
+    /// Reserved and live instances, counting each retained instance once.
+    pub component_instances: usize,
     /// Lifecycle records retained by the bus.
     pub lifecycle_events: usize,
     /// Topic records retained by the bus. A purging scope has detached them.
@@ -2414,6 +2462,15 @@ pub enum PrepareError {
         scope: String,
         limit: usize,
     },
+    ScopeInstanceLimit {
+        scope: String,
+        limit: usize,
+        requested: usize,
+    },
+    KernelInstanceLimit {
+        limit: usize,
+        requested: usize,
+    },
     Component {
         id: &'static str,
         reason: String,
@@ -2486,6 +2543,22 @@ impl fmt::Display for PrepareError {
             }
             Self::ScopePreparationLimit { scope, limit } => {
                 write!(f, "scope {scope} reached its preparation limit of {limit}")
+            }
+            Self::ScopeInstanceLimit {
+                scope,
+                limit,
+                requested,
+            } => {
+                write!(
+                    f,
+                    "scope {scope} cannot reserve {requested} component instances within its limit of {limit}"
+                )
+            }
+            Self::KernelInstanceLimit { limit, requested } => {
+                write!(
+                    f,
+                    "kernel cannot reserve {requested} component instances within its limit of {limit}"
+                )
             }
             Self::Component {
                 id,

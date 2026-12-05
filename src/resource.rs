@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::assembly::DependencyRoutes;
 use crate::configuration::{Configuration, Configurations};
 use crate::exclusive::ExclusiveLease;
+use crate::quota::InstancePermits;
 use crate::runtime::run_component;
 use crate::service::{Binding, Bindings, Cleanup, ServiceAccess, Started};
 use crate::task::{InstanceId, TaskOwner};
@@ -28,6 +29,7 @@ struct Instance {
     task_owner: Arc<TaskOwner>,
     configuration: Option<Arc<()>>,
     exclusive: Option<ExclusiveLease>,
+    _capacity: InstancePermits,
 }
 
 impl Resources {
@@ -55,6 +57,7 @@ impl Resources {
         task_owner: Arc<TaskOwner>,
         configuration: Option<&Configuration>,
         exclusive: Option<ExclusiveLease>,
+        capacity: InstancePermits,
     ) {
         self.insert(Arc::new(Instance {
             manifest: started.manifest,
@@ -63,11 +66,16 @@ impl Resources {
             task_owner,
             configuration: configuration.map(|configuration| configuration.identity.clone()),
             exclusive,
+            _capacity: capacity,
         }));
     }
 
     pub(crate) fn contains(&self, component: &str) -> bool {
         self.instances.contains_key(component)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.instances.len()
     }
 
     pub(crate) fn reuse(

@@ -2,8 +2,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::CallError;
-
 /// The limits a product uses for one scope throughout that scope's lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScopeLimits {
@@ -21,6 +19,8 @@ pub struct ScopeLimits {
     pub concurrent_calls: Option<NonZeroUsize>,
     /// Reserved and running managed tasks across revisions.
     pub background_tasks: NonZeroUsize,
+    /// Reserved and live component instances across private, active, and retired views.
+    pub component_instances: Option<NonZeroUsize>,
     /// Pending retirements allowed during ordinary assembly changes.
     pub retired_assemblies: NonZeroUsize,
     /// Concurrent private assembly preparations.
@@ -37,6 +37,7 @@ impl Default for ScopeLimits {
             async_event_waits: NonZeroUsize::new(64).unwrap(),
             concurrent_calls: None,
             background_tasks: NonZeroUsize::new(64).unwrap(),
+            component_instances: None,
             retired_assemblies: NonZeroUsize::new(8).unwrap(),
             preparations: NonZeroUsize::new(4).unwrap(),
         }
@@ -56,25 +57,67 @@ impl Quota {
         })
     }
 
-    pub(crate) fn acquire(
+    pub(crate) fn in_use(&self) -> usize {
+        self.in_use.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn acquire<E>(self: &Arc<Self>, full: impl FnOnce(usize) -> E) -> Result<Permit, E> {
+        self.acquire_units(1, full)
+    }
+
+    pub(crate) fn acquire_units<E>(
         self: &Arc<Self>,
-        full: impl FnOnce(usize) -> CallError,
-    ) -> Result<Permit, CallError> {
+        units: usize,
+        full: impl FnOnce(usize) -> E,
+    ) -> Result<Permit, E> {
         let limit = self.limit.get();
-        // Call and task owners synchronize lifecycle state separately.
-        self.in_use
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_use| {
-                (in_use < limit).then(|| in_use + 1)
-            })
-            .map_err(|_| full(limit))?;
-        Ok(Permit(self.clone()))
+        if units != 0 {
+            self.in_use
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_use| {
+                    (units <= limit - in_use).then(|| in_use + units)
+                })
+                .map_err(|_| full(limit))?;
+        }
+        Ok(Permit {
+            quota: self.clone(),
+            units,
+        })
     }
 }
 
-pub(crate) struct Permit(Arc<Quota>);
+pub(crate) struct Permit {
+    quota: Arc<Quota>,
+    units: usize,
+}
+
+impl Permit {
+    fn take_one(&mut self) -> Self {
+        self.units = self.units.checked_sub(1).expect("reserved instance slot");
+        Self {
+            quota: self.quota.clone(),
+            units: 1,
+        }
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.in_use.fetch_sub(1, Ordering::Relaxed);
+        if self.units != 0 {
+            self.quota.in_use.fetch_sub(self.units, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct InstancePermits {
+    pub(crate) scope: Permit,
+    pub(crate) kernel: Option<Permit>,
+}
+
+impl InstancePermits {
+    pub(crate) fn take_one(&mut self) -> Self {
+        Self {
+            scope: self.scope.take_one(),
+            kernel: self.kernel.as_mut().map(Permit::take_one),
+        }
     }
 }
