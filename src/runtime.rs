@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::availability::{Availability, AvailabilityBasis};
 use crate::configuration::{Configuration, ConfigurationType, Configurations};
 use crate::exclusive::ExclusiveResources;
 use crate::message::Messages;
@@ -31,6 +32,30 @@ struct Factory {
 struct ResolvedSelection {
     plan: Plan,
     configurations: Configurations,
+}
+
+impl ResolvedSelection {
+    fn filter_available(self, availability: &Availability) -> (Self, Vec<Suspension>) {
+        let Some(usable) = availability.usable() else {
+            return (self, Vec::new());
+        };
+        let (plan, suspended) = self.plan.resolve_available(usable);
+        (
+            Self {
+                plan,
+                configurations: self.configurations,
+            },
+            suspended,
+        )
+    }
+}
+
+enum ReconcileAvailability<'a> {
+    Report {
+        scope: &'a str,
+        usable: BTreeSet<&'static str>,
+    },
+    Recorded(&'a RegistrySnapshot),
 }
 
 fn unconfigured<'a>(selected: &[&'a str]) -> Vec<ComponentSelection<'a>> {
@@ -253,7 +278,7 @@ pub(crate) struct Scope {
     active: Option<Arc<Generation>>,
     retired: Vec<Retirement>,
     events: VecDeque<CommitEvent>,
-    availability: Option<BTreeSet<&'static str>>,
+    availability: Availability,
     observations_issued: u64,
     observations_applied: u64,
     preparing: usize,
@@ -268,7 +293,7 @@ impl Scope {
             active: None,
             retired: Vec::new(),
             events: VecDeque::new(),
-            availability: None,
+            availability: Availability::default(),
             observations_issued: 0,
             observations_applied: 0,
             preparing: 0,
@@ -313,6 +338,7 @@ impl Scope {
     fn preparation(
         &self,
         selection: &ResolvedSelection,
+        availability: AvailabilityBasis,
         task_limit: usize,
         permit: PreparationPermit,
     ) -> Preparation {
@@ -333,6 +359,7 @@ impl Scope {
         };
         Preparation {
             base_revision: self.revision(),
+            availability,
             resources,
             task_pool,
             permit,
@@ -478,7 +505,7 @@ impl Scope {
     }
 
     fn unavailable(&self, plan: &Plan) -> Option<&'static str> {
-        let available = self.availability.as_ref()?;
+        let available = self.availability.usable()?;
         plan.startup_order()
             .iter()
             .copied()
@@ -490,6 +517,7 @@ impl Scope {
         scope: &str,
         available: BTreeSet<&'static str>,
         capacity: usize,
+        catalog: &Catalog,
     ) -> Option<bool> {
         let withdrawn = if let Some(generation) = &self.active {
             let mut activity = generation.gate.state.lock().expect("call gate");
@@ -507,7 +535,7 @@ impl Scope {
             let withdrawn = generation.new_withdrawals(&available, &activity);
             generation.withdraw(&mut activity, &withdrawn);
         }
-        self.availability = Some(available);
+        self.availability.record(available, catalog);
         if withdrawn.is_empty() {
             return Some(false);
         }
@@ -598,7 +626,12 @@ impl Kernel {
             return Err(AvailabilityError::StaleObservation);
         }
         let changed = scope
-            .observe(&observation.scope, available, self.event_capacity)
+            .observe(
+                &observation.scope,
+                available,
+                self.event_capacity,
+                &self.catalog,
+            )
             .ok_or(AvailabilityError::RevisionExhausted)?;
         scope.observations_applied = observation.sequence;
         let status = scope.status();
@@ -701,7 +734,7 @@ impl Kernel {
             {
                 return Err(PrepareError::StaleRegistry);
             }
-            self.reserve_preparation(&mut state, scope, &selection)?
+            self.reserve_preparation(&mut state, scope, &selection, None)?
         };
         self.prepare_plan(scope, selection, preparation)
     }
@@ -711,6 +744,7 @@ impl Kernel {
         state: &mut State,
         name: &str,
         selection: &ResolvedSelection,
+        availability: Option<AvailabilityBasis>,
     ) -> Result<Preparation, PrepareError> {
         if let Some(scope) = state.scopes.get(name) {
             scope.check_open(name)?;
@@ -733,7 +767,9 @@ impl Kernel {
             state: Arc::downgrade(&self.state),
             scope: name.to_owned(),
         };
-        let preparation = scope.preparation(selection, self.task_limit, permit);
+        let availability = availability
+            .unwrap_or_else(|| scope.availability.capture(selection.plan.startup_order()));
+        let preparation = scope.preparation(selection, availability, self.task_limit, permit);
         state.preparing += 1;
         Ok(preparation)
     }
@@ -759,40 +795,76 @@ impl Kernel {
         configured: &[ComponentSelection<'_>],
         available: &[&str],
     ) -> Result<ReconcileReport, ReconcileError> {
-        let available = self.available_components(available);
-        let target = self.resolve_selection(configured).map(|selection| {
-            let (plan, suspended) = selection.plan.resolve_available(&available);
-            (
-                ResolvedSelection {
-                    plan,
-                    configurations: selection.configurations,
-                },
-                suspended,
-            )
-        });
+        self.reconcile_selection(
+            configured,
+            ReconcileAvailability::Report {
+                scope,
+                usable: self.available_components(available),
+            },
+        )
+    }
+
+    /// Apply a desired selection using the scope's recorded availability.
+    /// The registry snapshot authorizes only the inspected scope revision.
+    /// Without an availability report, every registered component is eligible.
+    pub fn reconcile_recorded_at(
+        &self,
+        snapshot: &RegistrySnapshot,
+        configured: &[ComponentSelection<'_>],
+    ) -> Result<ReconcileReport, ReconcileError> {
+        self.reconcile_selection(configured, ReconcileAvailability::Recorded(snapshot))
+    }
+
+    fn reconcile_selection(
+        &self,
+        configured: &[ComponentSelection<'_>],
+        availability: ReconcileAvailability<'_>,
+    ) -> Result<ReconcileReport, ReconcileError> {
+        let scope = match &availability {
+            ReconcileAvailability::Report { scope, .. } => *scope,
+            ReconcileAvailability::Recorded(snapshot) => &snapshot.scope,
+        };
+        let target = self.resolve_selection(configured);
         let (target, suspended, preparation) = {
             let mut state = self.state.lock().expect("kernel state");
             let target = match target {
-                Err(error) if !state.scopes.contains_key(scope) => {
+                Err(error)
+                    if matches!(&availability, ReconcileAvailability::Report { .. })
+                        && !state.scopes.contains_key(scope) =>
+                {
                     return Err(ReconcileError::Prepare(error));
                 }
                 result => result,
             };
-            let signal = state.events_changed.clone();
-            let current_scope = state
-                .scope_or_insert(scope, self.scope_limit)
-                .map_err(ReconcileError::Prepare)?;
-            let changed = current_scope
-                .observe(scope, available, self.event_capacity)
-                .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
-            current_scope.observations_applied = current_scope.observations_issued;
-            if changed {
-                signal.notify_all();
-            }
+            let current_scope = match availability {
+                ReconcileAvailability::Report { usable, .. } => {
+                    let signal = state.events_changed.clone();
+                    let current_scope = state
+                        .scope_or_insert(scope, self.scope_limit)
+                        .map_err(ReconcileError::Prepare)?;
+                    let changed = current_scope
+                        .observe(scope, usable, self.event_capacity, &self.catalog)
+                        .ok_or(ReconcileError::Prepare(PrepareError::RevisionExhausted))?;
+                    current_scope.observations_applied = current_scope.observations_issued;
+                    if changed {
+                        signal.notify_all();
+                    }
+                    current_scope
+                }
+                ReconcileAvailability::Recorded(snapshot) => state
+                    .scopes
+                    .get_mut(scope)
+                    .filter(|scope| scope.matches_registry(snapshot))
+                    .ok_or(ReconcileError::Prepare(PrepareError::StaleRegistry))?,
+            };
             current_scope
                 .check_open(scope)
                 .map_err(ReconcileError::Prepare)?;
-            let (target, suspended) = target.map_err(ReconcileError::Prepare)?;
+            let target = target.map_err(ReconcileError::Prepare)?;
+            let availability = current_scope
+                .availability
+                .capture(target.plan.startup_order());
+            let (target, suspended) = target.filter_available(&current_scope.availability);
             if current_scope.matches_selection(&target) {
                 return Ok(ReconcileReport {
                     revision: current_scope.revision(),
@@ -800,7 +872,7 @@ impl Kernel {
                 });
             }
             let preparation = self
-                .reserve_preparation(&mut state, scope, &target)
+                .reserve_preparation(&mut state, scope, &target, Some(availability))
                 .map_err(ReconcileError::Prepare)?;
             (target, suspended, preparation)
         };
@@ -836,7 +908,7 @@ impl Kernel {
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
-        preparation.permit.check_open()?;
+        preparation.check_current()?;
         let requests: Vec<_> = plan
             .startup_order()
             .iter()
@@ -852,7 +924,7 @@ impl Kernel {
             if preparation.resources.contains(id) {
                 continue;
             }
-            preparation.permit.check_open()?;
+            preparation.check_current()?;
             let manifest = Arc::new(
                 self.catalog
                     .manifest(id)
@@ -904,9 +976,10 @@ impl Kernel {
             }
         }
 
-        preparation.permit.check_open()?;
+        preparation.check_current()?;
         let Preparation {
             base_revision,
+            availability,
             resources,
             task_pool,
             permit,
@@ -914,6 +987,7 @@ impl Kernel {
         Ok(Prepared {
             owner: Arc::downgrade(&self.identity),
             base_revision,
+            availability,
             generation: Arc::new(Generation {
                 scope: scope.to_owned(),
                 revision,
@@ -965,6 +1039,12 @@ impl Kernel {
         }
         if let Some(id) = scope_state.unavailable(&generation.plan) {
             return Err(CommitError::Unavailable(id));
+        }
+        if let Some(id) = scope_state
+            .availability
+            .changed_component(&prepared.availability)
+        {
+            return Err(CommitError::AvailabilityChanged(id));
         }
         if scope_state.active.is_some() {
             let pending = scope_state.retired.len();
@@ -1262,6 +1342,7 @@ impl Drop for Kernel {
 pub struct Prepared {
     owner: Weak<()>,
     base_revision: u64,
+    availability: AvailabilityBasis,
     generation: Arc<Generation>,
     // Drop the private resources before returning the capacity reservation.
     _permit: PreparationPermit,
@@ -1269,21 +1350,29 @@ pub struct Prepared {
 
 struct Preparation {
     base_revision: u64,
+    availability: AvailabilityBasis,
     resources: Resources,
     task_pool: Arc<TaskPool>,
     permit: PreparationPermit,
 }
 
+impl Preparation {
+    fn check_current(&self) -> Result<(), PrepareError> {
+        let permit = &self.permit;
+        let state = permit.state.upgrade().expect("owning kernel");
+        let state = state.lock().expect("kernel state");
+        let scope = &state.scopes[&permit.scope];
+        scope.check_open(&permit.scope)?;
+        if let Some(id) = scope.availability.changed_component(&self.availability) {
+            return Err(PrepareError::AvailabilityChanged(id));
+        }
+        Ok(())
+    }
+}
+
 struct PreparationPermit {
     state: Weak<Mutex<State>>,
     scope: String,
-}
-
-impl PreparationPermit {
-    fn check_open(&self) -> Result<(), PrepareError> {
-        let state = self.state.upgrade().expect("owning kernel");
-        state.lock().expect("kernel state").scopes[&self.scope].check_open(&self.scope)
-    }
 }
 
 impl Drop for PreparationPermit {
@@ -1299,7 +1388,7 @@ impl Drop for PreparationPermit {
             if scope.phase == ScopePhase::Open
                 && scope.preparing == 0
                 && scope.active.is_none()
-                && scope.availability.is_none()
+                && scope.availability.usable().is_none()
             {
                 state.scopes.remove(&self.scope)
             } else {
@@ -1589,6 +1678,7 @@ pub enum PrepareError {
         cleanup_failed: bool,
     },
     Unavailable(&'static str),
+    AvailabilityChanged(&'static str),
     ScopeClosing(String),
     ScopeLimit(usize),
     PreparationLimit(usize),
@@ -1640,6 +1730,12 @@ impl fmt::Display for PrepareError {
                 Ok(())
             }
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
+            Self::AvailabilityChanged(id) => {
+                write!(
+                    f,
+                    "component {id} changed availability during assembly preparation"
+                )
+            }
             Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::ScopeLimit(limit) => write!(f, "kernel scope limit of {limit} reached"),
             Self::PreparationLimit(limit) => {
@@ -1679,6 +1775,7 @@ pub enum CommitError {
     ScopeClosing(String),
     Stale { expected: u64, current: u64 },
     Unavailable(&'static str),
+    AvailabilityChanged(&'static str),
     RetirementBacklog { pending: usize, limit: usize },
 }
 
@@ -1692,6 +1789,12 @@ impl fmt::Display for CommitError {
                 "expected revision {expected}, but the active revision is {current}"
             ),
             Self::Unavailable(id) => write!(f, "component {id} is currently unavailable"),
+            Self::AvailabilityChanged(id) => {
+                write!(
+                    f,
+                    "component {id} changed availability during assembly preparation"
+                )
+            }
             Self::RetirementBacklog { pending, limit } => write!(
                 f,
                 "scope has {pending} retired assemblies waiting for cleanup (limit {limit})"

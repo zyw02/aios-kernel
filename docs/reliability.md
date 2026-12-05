@@ -35,12 +35,13 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K20 | 并发装配或快速切换让两个实例争用一个独占资源 | 在启动回调前原子检查并预留本次全部独占资源。实例通过正常回收结束占用 | TLA+ `ReservationCoversEveryInstance`、`ReleaseFollowsCleanup`，以及冲突、在途调用和清理中的 Rust 测试 |
 | K21 | 回收失败仍允许新实例争用资源，或过期恢复指令解除新故障 | 任何登记的清理失败都会保留该实例的独占资源。只有宿主基于当前失败凭据才能解除占用 | TLA+ `FailedResourcesRemainUnassigned`、`RecoveryUsesTheCurrentFailure`，以及 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
 | K22 | 延迟的健康报告覆盖更新的故障判断，或向同名新作用域写入旧运行实例的状态 | 报告凭据绑定原作用域及派发顺序。内核原子校验并应用报告，过期结果不更改可用集合 | `asynchronous_availability_rejects_delayed_results_without_stopping_healthy_services`、`availability_tickets_cannot_override_combined_reports_or_cross_scope_incarnations` |
+| K23 | 目标组件在候选准备期间失效后恢复，导致故障前的实例发布，或恢复后的组件被旧降级计划遗漏 | 记录目标组件的可用性变化，在启动边界和提交时重新校验。按最新记录重新计算可运行子集 | TLA+ `PublishingUsesCurrentAvailability`、`latest_availability_blocks_prepared_components_even_without_an_active_assembly`、`recorded_reconciliation_rejects_a_plan_when_a_suspended_component_recovers` |
 
 ## 形式化检查及范围
 
 `verification/Assembly.tla` 描述一个作用域的常规装配协议。`Assembly.cfg` 设置两个并发候选、两个调用方和三个提交修订，通知与待回收修订的容量均为一。TLC 遍历该边界内的状态，检查旧候选、旧句柄、回收与事件顺序。
 
-`verification/Availability.tla` 检查故障撤回。模型含一个提供者、一个依赖者、一个独立组件和两个并发候选，最多四个可见修订。故障报告、候选准备或失败、提交及在途调用可以交错。TLC 检查独立服务保持可见，以及撤回后新依赖调用不会进入失效组件。
+`verification/Availability.tla` 检查故障撤回和按记录重新装配。模型含一个提供者、一个依赖者、一个独立组件和两个并发候选，最多四个可见修订和两次可用性变化。故障报告、恢复、候选准备或失败、提交及在途调用可以交错。TLC 检查独立服务保持可见、新依赖调用只使用可用组件，以及目标提供者发生可用性变化后旧候选无法发布。
 
 `verification/InstanceReuse.tla` 检查常规切换中实例的留用和回收。模型含一个服务位置、两个候选、三个修订以及各一个调用和任务。TLC 检查持有中的实例不会提前回收、任务的取消跟随实例退出、句柄只接纳对当前实例的调用。Rust 集成测试另外覆盖多个组件和传递依赖的组合。
 

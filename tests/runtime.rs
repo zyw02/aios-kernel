@@ -548,6 +548,9 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
 fn latest_availability_blocks_prepared_components_even_without_an_active_assembly() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "store", "data");
+    builder
+        .register(Manifest::new("unrelated"), |_| Ok(()))
+        .unwrap();
     let kernel = builder.build();
     let candidate = kernel.prepare("scope", &["store"]).unwrap();
     let result = kernel.reconcile("scope", &["unknown"], &[]);
@@ -561,9 +564,20 @@ fn latest_availability_blocks_prepared_components_even_without_an_active_assembl
         Err(CommitError::Unavailable("store"))
     );
     kernel.reconcile("scope", &[], &["store"]).unwrap();
+    let before_outage = kernel.prepare("scope", &["store"]).unwrap();
+    kernel.reconcile("scope", &[], &[]).unwrap();
+    kernel.reconcile("scope", &[], &["store"]).unwrap();
+    assert_eq!(kernel.status("scope").revision, 0);
+    assert_eq!(
+        kernel.commit(before_outage),
+        Err(CommitError::AvailabilityChanged("store"))
+    );
+
+    let fresh = kernel.prepare("scope", &["store"]).unwrap();
     kernel
-        .commit(kernel.prepare("scope", &["store"]).unwrap())
+        .reconcile("scope", &[], &["store", "unrelated"])
         .unwrap();
+    assert_eq!(kernel.commit(fresh), Ok(1));
 }
 
 #[test]
@@ -608,19 +622,97 @@ fn asynchronous_availability_rejects_delayed_results_without_stopping_healthy_se
         Err(PrepareError::Unavailable("store"))
     ));
 
+    let desired = selected.map(ComponentSelection::new);
+    let degraded = kernel.registry("scope").unwrap();
+    let partial = kernel.reconcile_recorded_at(&degraded, &desired).unwrap();
+    assert_eq!(partial.revision, 4);
+    assert_eq!(
+        partial.suspended,
+        [Suspension {
+            component: "store",
+            reason: SuspensionReason::Unavailable,
+        }]
+    );
+    let before_recovery = kernel.registry("scope").unwrap();
     let restored = kernel.begin_availability_observation(&snapshot).unwrap();
     let status = kernel.report_availability(restored, &selected).unwrap();
-    assert_eq!(status.revision, 3);
+    assert_eq!(status.revision, 4);
     assert_eq!(status.components, ["health"]);
     assert_eq!(
-        kernel.commit(kernel.prepare("scope", &selected).unwrap()),
-        Ok(4)
+        kernel.reconcile_recorded_at(&degraded, &desired),
+        Err(ReconcileError::Prepare(PrepareError::StaleRegistry))
     );
+    let restored = kernel
+        .reconcile_recorded_at(&before_recovery, &desired)
+        .unwrap();
+    assert_eq!(restored.revision, 5);
+    assert!(restored.suspended.is_empty());
     assert_eq!(
         store.call(|value, _| value.clone()),
         Err(CallError::Retired)
     );
     assert_eq!(health.call(|value, _| *value), Ok(true));
+    assert!(kernel.service::<Store>("scope").is_some());
+}
+
+#[test]
+fn recorded_reconciliation_rejects_a_plan_when_a_suspended_component_recovers() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "recovered");
+    let starts = AtomicUsize::new(0);
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let (entered, starting) = mpsc::channel();
+    let (resume, finishing) = mpsc::channel();
+    let finishing = Mutex::new(finishing);
+    let timeout = Duration::from_secs(5);
+    let observe_cleanups = cleanups.clone();
+    builder
+        .register(Manifest::new("health").provides::<Health>(0), move |ctx| {
+            let cleanups = observe_cleanups.clone();
+            ctx.defer(move |_| {
+                cleanups.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            if starts.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered.send(())?;
+                finishing.lock().unwrap().recv_timeout(timeout)?;
+            }
+            ctx.publish::<Health>(Box::new(true))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(kernel.commit(kernel.prepare("scope", &[]).unwrap()), Ok(1));
+    let snapshot = kernel.registry("scope").unwrap();
+    let report = kernel.begin_availability_observation(&snapshot).unwrap();
+    kernel.report_availability(report, &["health"]).unwrap();
+    let desired = ["store", "health"].map(ComponentSelection::new);
+    std::thread::scope(|threads| {
+        let preparing = threads.spawn(|| kernel.reconcile_recorded_at(&snapshot, &desired));
+        starting.recv_timeout(timeout).unwrap();
+        let report = kernel.begin_availability_observation(&snapshot).unwrap();
+        let recovered = kernel
+            .report_availability(report, &["store", "health"])
+            .unwrap();
+        assert_eq!(recovered.revision, 1);
+        assert!(recovered.components.is_empty());
+        resume.send(()).unwrap();
+        assert_eq!(
+            preparing.join().unwrap(),
+            Err(ReconcileError::Prepare(PrepareError::AvailabilityChanged(
+                "store"
+            )))
+        );
+    });
+    assert_eq!(cleanups.load(Ordering::Relaxed), 1);
+    assert!(kernel.service::<Health>("scope").is_none());
+    assert_eq!(
+        kernel.reconcile_recorded_at(&snapshot, &desired).unwrap(),
+        aios_kernel::ReconcileReport {
+            revision: 2,
+            suspended: Vec::new(),
+        }
+    );
+    assert!(kernel.service::<Health>("scope").is_some());
     assert!(kernel.service::<Store>("scope").is_some());
 }
 
