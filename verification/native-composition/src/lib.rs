@@ -21,6 +21,9 @@ pub fn reference_kernel() -> Result<Kernel, AssemblyError> {
     builder.register_configured(
         Manifest::new(LOCAL_SOURCE).provides_named::<TextSource>("primary", 1),
         |context, text: &String| {
+            if text.trim().is_empty() {
+                return Err("local source needs nonempty text".into());
+            }
             context.publish_named::<TextSource>("primary", Box::new(LocalText(text.clone())))
         },
     )?;
@@ -33,7 +36,8 @@ pub fn reference_kernel() -> Result<Kernel, AssemblyError> {
 
 pub fn compact_limits() -> ScopeLimits {
     ScopeLimits {
-        component_instances: NonZeroUsize::new(2),
+        // Two active instances and two slots for a private replacement.
+        component_instances: NonZeroUsize::new(4),
         concurrent_calls: Some(NonZeroUsize::MIN),
         preparations: NonZeroUsize::MIN,
         ..ScopeLimits::default()

@@ -27,3 +27,15 @@ python3 profile_sample.py --reference-profiles .
 ```
 
 CI 对解压后的同一批文件运行上述资源测试。精简参考程序的文件大小和启动到就绪期间的峰值 RSS 必须各低于 10 MB，每项的上限为 10,000,000 字节。目标设备复测需要 Python 3 及可读取进程内存的 Linux `/proc`。实际产品仍需用自己的组件和设备验收。
+
+## 运行时装配
+
+参考宿主读取 UTF-8 配置。文件中的 `source` 选择报告组件的数据来源，`text` 是该来源的启动配置。精简版支持 `primary`，标准版增加 `expanded`，增强版再增加异步启动的 `recovered`。以下命令在同一进程中切换标准版的数据来源。
+
+```sh
+printf 'source=primary\ntext=local report\n' > initial.conf
+printf 'source=expanded\ntext=expanded report\n' > updated.conf
+printf 'apply updated.conf\nread\nquit\n' | ./standard --config initial.conf --interactive
+```
+
+`apply` 先校验配置和装配计划，再准备并发布候选。配置无误且内容发生变化才推进修订。失败时可以用 `read` 继续读取当前服务。省略 `--interactive` 时，程序装配并读取一次后退出。
