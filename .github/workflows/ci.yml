@@ -41,6 +41,13 @@ jobs:
           cargo +1.98.1 fmt --all --manifest-path verification/native-composition/Cargo.toml --check
           cargo +1.98.1 clippy --locked --manifest-path verification/native-composition/Cargo.toml --workspace --all-targets --all-features -- -D warnings
           cargo +1.98.1 test --locked --manifest-path verification/native-composition/Cargo.toml --workspace
+      - name: Verify an independent Git consumer
+        if: matrix.arch == 'x86_64' && github.event_name != 'pull_request'
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.1
+          KERNEL_GIT_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          KERNEL_REVISION: ${{ github.sha }}
+        run: python3 verification/check_git_consumer.py "$KERNEL_GIT_URL" "$KERNEL_REVISION"
       - name: Run both native profiles
         run: |
           cargo +1.98.1 run --locked --example native_profiles

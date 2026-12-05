@@ -14,6 +14,17 @@ CI 在 Linux x64 和 arm64 上执行格式检查、Clippy、Rust 测试和两个
 
 [跨包装配验收](verification/native-composition/tests/product_profiles.rs) 让标准版、增强版和精简版的参考配置在同一个内核中运行。组件以独立 Rust 包提供，宿主运行时登记并装配。测试验证正常切换期间旧调用能完成，以及增强版故障撤回、等待异步替代组件、提交和卸载期间，另两版持续提供原有服务。
 
+## 在独立 Rust 项目中使用
+
+在宿主或工作区的 `Cargo.toml` 固定要使用的内核提交，并为应用提交 `Cargo.lock`。宿主、组件和共用的服务接口包使用同一份内核依赖。以下为一个可用的提交。
+
+```toml
+[dependencies]
+aios-kernel = { git = "https://github.com/zyw02/aios-kernel.git", rev = "d20b31917d7492ef70ee4f877a0339a78bbe5bac" }
+```
+
+宿主用 `KernelBuilder` 创建内核，用 `ComponentBatch` 注册 Rust 组件，再按作用域准备并提交装配。可参考[宿主、服务接口包及两个组件包](verification/native-composition)。GitHub CI 对发布到仓库的提交另建临时消费者工作区，从 Git 拉取该提交，验证锁文件只解析到同一个内核，然后运行跨包切换和回收测试。
+
 ## 在 Linux 设备复测
 
 成功的 CI 运行提供 `aios-reference-x86_64` 和 `aios-reference-aarch64` 下载，保留 14 天。每个压缩包包含三份静态链接的参考程序、源码提交号、文件校验值和 Linux 复测脚本。解压到独立目录后运行相应程序。
