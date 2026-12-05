@@ -47,6 +47,14 @@ impl Export {
     pub fn of<S: Service>(minor: u16) -> Self {
         Self(Contract::of::<S>(minor))
     }
+
+    pub(crate) fn id(self) -> ServiceId {
+        self.0.id
+    }
+
+    pub(crate) fn matches<S: Service>(self) -> bool {
+        self.0.id == S::ID && self.0.marker == TypeId::of::<S>()
+    }
 }
 
 /// A component's requirement for a service and its minimum compatible minor version.
@@ -56,6 +64,10 @@ pub struct Import(Contract);
 impl Import {
     pub fn of<S: Service>(minimum_minor: u16) -> Self {
         Self(Contract::of::<S>(minimum_minor))
+    }
+
+    pub(crate) fn matches<S: Service>(self) -> bool {
+        self.0.id == S::ID && self.0.marker == TypeId::of::<S>()
     }
 }
 

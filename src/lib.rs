@@ -2,5 +2,14 @@
 //! Type-checked service contracts and dependency plans for native components.
 
 mod assembly;
+mod runtime;
+mod service;
 
 pub use assembly::{AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceId};
+pub use runtime::{
+    CleanupFailure, CommitError, Kernel, KernelBuilder, PrepareError, Prepared, ReapReport,
+    RetiredAssembly, ScopeStatus,
+};
+pub use service::{
+    CallContext, CallError, ComponentError, ServiceHandle, StartContext, StartResult,
+};

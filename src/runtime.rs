@@ -1,0 +1,452 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use crate::service::{Bindings, Started};
+use crate::{
+    AssemblyError, CallContext, CallError, Catalog, Manifest, Plan, Service, ServiceHandle,
+    StartContext, StartResult,
+};
+
+type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
+
+#[derive(Default)]
+pub struct KernelBuilder {
+    catalog: Catalog,
+    startup: BTreeMap<&'static str, Start>,
+}
+
+impl KernelBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync + 'static,
+    ) -> Result<(), AssemblyError> {
+        let id = manifest.id;
+        self.catalog.register(manifest)?;
+        self.startup.insert(id, Box::new(start));
+        Ok(())
+    }
+
+    pub fn build(self) -> Kernel {
+        Kernel {
+            catalog: self.catalog,
+            startup: self.startup,
+            identity: Arc::new(()),
+            state: Mutex::new(State::default()),
+        }
+    }
+}
+
+/// A native component runtime with an independent committed assembly per scope.
+pub struct Kernel {
+    catalog: Catalog,
+    startup: BTreeMap<&'static str, Start>,
+    identity: Arc<()>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    active: BTreeMap<String, Arc<Generation>>,
+    retired: Vec<Arc<Generation>>,
+}
+
+impl State {
+    fn revision(&self, scope: &str) -> u64 {
+        self.active
+            .get(scope)
+            .map_or(0, |generation| generation.revision)
+    }
+}
+
+impl Kernel {
+    pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
+        self.catalog.plan(selected)
+    }
+
+    /// Validate and start a candidate privately. A failed candidate leaves the
+    /// active assembly alone. Start callbacks and cleanup run outside state locks.
+    pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
+        let plan = self.plan(selected).map_err(PrepareError::Plan)?;
+        let base_revision = self.state.lock().expect("kernel state").revision(scope);
+        let revision = base_revision
+            .checked_add(1)
+            .ok_or(PrepareError::RevisionExhausted)?;
+        let mut started = Vec::with_capacity(plan.startup_order().len());
+        let mut bindings = Bindings::new();
+        for &id in plan.startup_order() {
+            let manifest = self.catalog.manifest(id).expect("registered component");
+            let mut component = Started::new(Arc::new(manifest.clone()));
+            let start = &self.startup[id];
+            let result = run_component(|| {
+                start(&mut StartContext {
+                    bindings: &bindings,
+                    component: &mut component,
+                })
+            });
+            let result = result.and_then(|()| {
+                for export in &manifest.exports {
+                    let service = export.id();
+                    if !component.bindings.contains_key(&service) {
+                        return Err(format!("declared service {service} was not published"));
+                    }
+                }
+                Ok(())
+            });
+            bindings.extend(
+                component
+                    .bindings
+                    .iter()
+                    .map(|(&id, binding)| (id, Arc::downgrade(binding))),
+            );
+            started.push(component);
+            if let Err(reason) = result {
+                return Err(PrepareError::Component {
+                    id,
+                    reason,
+                    cleanup: stop(&bindings, started),
+                });
+            }
+        }
+
+        Ok(Prepared {
+            owner: Arc::downgrade(&self.identity),
+            base_revision,
+            generation: Arc::new(Generation {
+                scope: scope.to_owned(),
+                revision,
+                plan,
+                bindings,
+                started: Mutex::new(Some(started)),
+                gate: Gate::default(),
+            }),
+        })
+    }
+
+    /// Atomically publish a candidate prepared against the current scope revision.
+    ///
+    /// The same prepared value cannot be submitted twice.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::KernelBuilder;
+    /// let kernel = KernelBuilder::new().build();
+    /// let candidate = kernel.prepare("scope", &[]).unwrap();
+    /// kernel.commit(candidate).unwrap();
+    /// kernel.commit(candidate).unwrap();
+    /// ```
+    pub fn commit(&self, prepared: Prepared) -> Result<u64, CommitError> {
+        let Prepared {
+            owner,
+            base_revision,
+            generation,
+        } = prepared;
+        if !owner
+            .upgrade()
+            .is_some_and(|candidate| Arc::ptr_eq(&self.identity, &candidate))
+        {
+            return Err(CommitError::ForeignKernel);
+        }
+        let mut state = self.state.lock().expect("kernel state");
+        let current = state.revision(&generation.scope);
+        if current != base_revision {
+            return Err(CommitError::Stale {
+                expected: base_revision,
+                current,
+            });
+        }
+        if let Some(previous) = state.active.get(&generation.scope) {
+            previous.gate.close();
+        }
+        let revision = generation.revision;
+        if let Some(previous) = state.active.insert(generation.scope.clone(), generation) {
+            state.retired.push(previous);
+        }
+        Ok(revision)
+    }
+
+    pub fn status(&self, scope: &str) -> ScopeStatus {
+        let state = self.state.lock().expect("kernel state");
+        let components = state.active.get(scope).map_or_else(Vec::new, |generation| {
+            generation.plan.startup_order().to_vec()
+        });
+        ScopeStatus {
+            revision: state.revision(scope),
+            components,
+        }
+    }
+
+    pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
+        let state = self.state.lock().expect("kernel state");
+        let generation = state.active.get(scope)?;
+        let binding = generation.bindings.get(&S::ID)?.upgrade()?;
+        binding.matches::<S>().then(|| ServiceHandle {
+            generation: Arc::downgrade(generation),
+            marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Wait up to `budget` for retired calls to drain, then run ready cleanups.
+    /// The budget applies to waiting for calls. Synchronous cleanup runs to completion.
+    pub fn collect_retired(&self, budget: Duration) -> ReapReport {
+        let retired = self.state.lock().expect("kernel state").retired.clone();
+        let start = Instant::now();
+        let mut cleaned = Vec::new();
+        for generation in &retired {
+            if generation
+                .gate
+                .wait_for_idle(budget.saturating_sub(start.elapsed()))
+                && let Some(failures) = generation.finish()
+            {
+                cleaned.push(RetiredAssembly {
+                    scope: generation.scope.clone(),
+                    revision: generation.revision,
+                    failures,
+                });
+                self.state
+                    .lock()
+                    .expect("kernel state")
+                    .retired
+                    .retain(|candidate| !Arc::ptr_eq(candidate, generation));
+            }
+        }
+        let pending = self.state.lock().expect("kernel state").retired.len();
+        ReapReport { cleaned, pending }
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().expect("kernel state");
+        for generation in state.active.values() {
+            generation.gate.close();
+        }
+    }
+}
+
+/// A prepared assembly tied to a single runtime and base revision.
+#[must_use = "drop the prepared assembly to discard it, or submit it to the kernel"]
+pub struct Prepared {
+    owner: Weak<()>,
+    base_revision: u64,
+    generation: Arc<Generation>,
+}
+
+pub(crate) struct Generation {
+    scope: String,
+    revision: u64,
+    plan: Plan,
+    pub(crate) bindings: Bindings,
+    started: Mutex<Option<Vec<Started>>>,
+    gate: Gate,
+}
+
+impl Generation {
+    pub(crate) fn admit(&self) -> Result<Admission<'_>, CallError> {
+        self.gate.admit()
+    }
+
+    fn finish(&self) -> Option<Vec<CleanupFailure>> {
+        let started = self.started.lock().expect("started components").take()?;
+        Some(stop(&self.bindings, started))
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn stop(bindings: &Bindings, started: Vec<Started>) -> Vec<CleanupFailure> {
+    let mut failures = Vec::new();
+    for component in started.into_iter().rev() {
+        let Started {
+            manifest,
+            bindings: published,
+            cleanup,
+        } = component;
+        let id = manifest.id;
+        for cleanup in cleanup.into_iter().rev() {
+            if let Err(reason) = run_component(|| {
+                cleanup(CallContext {
+                    owner: &manifest,
+                    bindings,
+                })
+            }) {
+                failures.push(CleanupFailure {
+                    component: id,
+                    reason,
+                });
+            }
+        }
+        for service in published.into_values() {
+            if let Err(reason) = run_component(|| {
+                drop(service);
+                Ok(())
+            }) {
+                failures.push(CleanupFailure {
+                    component: id,
+                    reason,
+                });
+            }
+        }
+    }
+    failures
+}
+
+fn run_component(run: impl FnOnce() -> StartResult) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        run().map_err(|error| error.to_string())
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            let panic_message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-string panic");
+            Err(format!("component panicked: {panic_message}"))
+        }
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<Activity>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct Activity {
+    closed: bool,
+    calls: usize,
+}
+
+impl Gate {
+    fn admit(&self) -> Result<Admission<'_>, CallError> {
+        let mut state = self.state.lock().expect("call gate");
+        if state.closed {
+            return Err(CallError::Retired);
+        }
+        state.calls += 1;
+        Ok(Admission(self))
+    }
+
+    fn close(&self) {
+        self.state.lock().expect("call gate").closed = true;
+    }
+
+    fn wait_for_idle(&self, budget: Duration) -> bool {
+        let state = self.state.lock().expect("call gate");
+        let (state, _) = self
+            .idle
+            .wait_timeout_while(state, budget, |state| state.calls != 0)
+            .expect("call gate");
+        state.calls == 0
+    }
+}
+
+pub(crate) struct Admission<'a>(&'a Gate);
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().expect("call gate");
+        state.calls -= 1;
+        if state.calls == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ScopeStatus {
+    pub revision: u64,
+    pub components: Vec<&'static str>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct CleanupFailure {
+    pub component: &'static str,
+    pub reason: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RetiredAssembly {
+    pub scope: String,
+    pub revision: u64,
+    pub failures: Vec<CleanupFailure>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ReapReport {
+    pub cleaned: Vec<RetiredAssembly>,
+    pub pending: usize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PrepareError {
+    Plan(AssemblyError),
+    Component {
+        id: &'static str,
+        reason: String,
+        cleanup: Vec<CleanupFailure>,
+    },
+    RevisionExhausted,
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plan(error) => error.fmt(f),
+            Self::Component {
+                id,
+                reason,
+                cleanup,
+            } => {
+                write!(
+                    f,
+                    "component {id} failed to start: {reason} ({} cleanup failures)",
+                    cleanup.len()
+                )
+            }
+            Self::RevisionExhausted => f.write_str("the scope has no remaining revision numbers"),
+        }
+    }
+}
+
+impl Error for PrepareError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Plan(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CommitError {
+    ForeignKernel,
+    Stale { expected: u64, current: u64 },
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ForeignKernel => f.write_str("the assembly was prepared by a different kernel"),
+            Self::Stale { expected, current } => write!(
+                f,
+                "expected revision {expected}, but the active revision is {current}"
+            ),
+        }
+    }
+}
+
+impl Error for CommitError {}

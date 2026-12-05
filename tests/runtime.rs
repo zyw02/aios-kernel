@@ -1,0 +1,239 @@
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use aios_kernel::{
+    CallError, CommitError, KernelBuilder, Manifest, PrepareError, Service, ServiceId,
+};
+
+struct Store;
+impl Service for Store {
+    const ID: ServiceId = ServiceId {
+        name: "test.store",
+        major: 1,
+    };
+    type Api = String;
+}
+
+struct View;
+impl Service for View {
+    const ID: ServiceId = ServiceId {
+        name: "test.view",
+        major: 1,
+    };
+    type Api = usize;
+}
+
+fn register_store(builder: &mut KernelBuilder, id: &'static str, value: &'static str) {
+    builder
+        .register(Manifest::new(id).provides::<Store>(1), move |ctx| {
+            ctx.publish::<Store>(Box::new(value.to_owned()))
+        })
+        .unwrap();
+}
+
+#[test]
+fn private_candidate_is_visible_only_after_commit_and_in_its_scope() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store-a", "a");
+    register_store(&mut builder, "store-b", "b");
+    let kernel = builder.build();
+    let prepared = kernel.prepare("scope-a", &["store-a"]).unwrap();
+    assert!(kernel.service::<Store>("scope-a").is_none());
+    assert_eq!(kernel.commit(prepared).unwrap(), 1);
+
+    let prepared = kernel.prepare("scope-b", &["store-b"]).unwrap();
+    assert_eq!(kernel.commit(prepared).unwrap(), 1);
+    let read = |scope| {
+        kernel
+            .service::<Store>(scope)
+            .unwrap()
+            .call(|value, _| value.clone())
+            .unwrap()
+    };
+    assert_eq!(read("scope-a"), "a");
+    assert_eq!(read("scope-b"), "b");
+}
+
+#[test]
+fn failed_candidate_disposes_owned_effects_and_preserves_active_assembly() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "live", "live");
+    let provider_log = log.clone();
+    builder
+        .register(
+            Manifest::new("candidate").provides::<Store>(1),
+            move |ctx| {
+                let log = provider_log.clone();
+                ctx.defer(move |_| {
+                    log.lock().unwrap().push("provider");
+                    Ok(())
+                });
+                ctx.publish::<Store>(Box::new("candidate".into()))
+            },
+        )
+        .unwrap();
+    let consumer_log = log.clone();
+    builder
+        .register(Manifest::new("broken").requires::<Store>(1), move |ctx| {
+            let log = consumer_log.clone();
+            ctx.defer(move |ctx| {
+                assert_eq!(
+                    ctx.with_dependency::<Store, _>(|value, _| value.clone())?,
+                    "candidate"
+                );
+                log.lock().unwrap().push("consumer");
+                Ok(())
+            });
+            Err("startup failed".into())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("main", &["live"]).unwrap())
+        .unwrap();
+    let result = kernel.prepare("main", &["broken", "candidate"]);
+    assert!(
+        matches!(result, Err(PrepareError::Component { id: "broken", ref reason, ref cleanup }) if reason == "startup failed" && cleanup.is_empty())
+    );
+    assert_eq!(*log.lock().unwrap(), ["consumer", "provider"]);
+    assert_eq!(kernel.status("main").revision, 1);
+    assert_eq!(
+        kernel
+            .service::<Store>("main")
+            .unwrap()
+            .call(|value, _| value.clone())
+            .unwrap(),
+        "live"
+    );
+}
+
+#[test]
+fn stale_and_foreign_candidates_cannot_activate() {
+    let kernel = KernelBuilder::new().build();
+    let stale = kernel.prepare("scope", &[]).unwrap();
+    let new = kernel.prepare("scope", &[]).unwrap();
+    kernel.commit(new).unwrap();
+    assert_eq!(
+        kernel.commit(stale),
+        Err(CommitError::Stale {
+            expected: 0,
+            current: 1
+        })
+    );
+
+    let foreign = KernelBuilder::new().build();
+    let candidate = kernel.prepare("scope", &[]).unwrap();
+    assert_eq!(foreign.commit(candidate), Err(CommitError::ForeignKernel));
+    assert_eq!(foreign.status("scope").revision, 0);
+    assert_eq!(kernel.status("scope").revision, 1);
+}
+
+#[test]
+fn old_handle_rejects_new_calls_and_inflight_dependencies_keep_their_original_view() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "old", "old");
+    register_store(&mut builder, "new", "new");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(17)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["old", "view"]).unwrap())
+        .unwrap();
+    let old_handle = kernel.service::<View>("scope").unwrap();
+    let inflight = kernel.service::<View>("scope").unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        inflight
+            .call(|_, ctx| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                ctx.with_dependency::<Store, _>(|value, _| value.clone())
+                    .unwrap()
+            })
+            .unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    kernel
+        .commit(kernel.prepare("scope", &["new", "view"]).unwrap())
+        .unwrap();
+    assert_eq!(old_handle.call(|value, _| *value), Err(CallError::Retired));
+    let current = kernel.service::<View>("scope").unwrap();
+    assert_eq!(
+        current
+            .call(|_, ctx| ctx
+                .with_dependency::<Store, _>(|value, _| value.clone())
+                .unwrap())
+            .unwrap(),
+        "new"
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 1);
+    resume.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), "old");
+    let report = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.cleaned[0].revision, 1);
+    assert!(report.cleaned[0].failures.is_empty());
+}
+
+#[test]
+fn component_cannot_fetch_an_undeclared_dependency() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "value");
+    builder
+        .register(Manifest::new("view").provides::<View>(0), |ctx| {
+            ctx.publish::<View>(Box::new(17))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["store", "view"]).unwrap())
+        .unwrap();
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|_, ctx| { ctx.with_dependency::<Store, _>(|value, _| value.clone()) })
+            .unwrap(),
+        Err(CallError::UndeclaredDependency {
+            component: "view",
+            service: Store::ID
+        })
+    );
+}
+
+#[test]
+fn cleanup_failure_does_not_skip_remaining_callbacks() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = KernelBuilder::new();
+    let observed = log.clone();
+    builder
+        .register(Manifest::new("effects"), move |ctx| {
+            let log = observed.clone();
+            ctx.defer(move |_| {
+                log.lock().unwrap().push("first");
+                Ok(())
+            });
+            ctx.defer(|_| Err("cleanup failed".into()));
+            Ok(())
+        })
+        .unwrap();
+    let kernel = builder.build();
+    kernel
+        .commit(kernel.prepare("scope", &["effects"]).unwrap())
+        .unwrap();
+    kernel
+        .commit(kernel.prepare("scope", &[]).unwrap())
+        .unwrap();
+    let report = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.cleaned[0].failures[0].reason, "cleanup failed");
+    assert_eq!(*log.lock().unwrap(), ["first"]);
+}

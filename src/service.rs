@@ -1,0 +1,201 @@
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Weak};
+
+use crate::runtime::Generation;
+use crate::{Manifest, Service, ServiceId};
+
+pub type ComponentError = Box<dyn Error + Send + Sync>;
+pub type StartResult = Result<(), ComponentError>;
+pub(crate) type Cleanup = Box<dyn for<'call> FnOnce(CallContext<'call>) -> StartResult + Send>;
+pub(crate) type Bindings = BTreeMap<ServiceId, Weak<Binding>>;
+
+pub(crate) struct Binding {
+    owner: Arc<Manifest>,
+    service: Box<dyn Any + Send + Sync>,
+}
+
+impl Binding {
+    pub(crate) fn matches<S: Service>(&self) -> bool {
+        self.owner
+            .exports
+            .iter()
+            .any(|export| export.matches::<S>())
+    }
+}
+
+pub(crate) struct Started {
+    pub(crate) manifest: Arc<Manifest>,
+    pub(crate) bindings: BTreeMap<ServiceId, Arc<Binding>>,
+    pub(crate) cleanup: Vec<Cleanup>,
+}
+
+impl Started {
+    pub(crate) fn new(manifest: Arc<Manifest>) -> Self {
+        Self {
+            manifest,
+            bindings: BTreeMap::new(),
+            cleanup: Vec::new(),
+        }
+    }
+}
+
+/// Capabilities borrowed by a component during startup.
+pub struct StartContext<'a> {
+    pub(crate) bindings: &'a Bindings,
+    pub(crate) component: &'a mut Started,
+}
+
+impl StartContext<'_> {
+    pub fn with_dependency<S: Service, R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        self.context().with_dependency::<S, R>(run)
+    }
+
+    /// Install a declared implementation into the private, prepared assembly.
+    pub fn publish<S: Service>(&mut self, service: Box<S::Api>) -> StartResult {
+        let manifest = &self.component.manifest;
+        if !manifest.exports.iter().any(|export| export.matches::<S>()) {
+            return Err(format!("{} did not declare export {}", manifest.id, S::ID).into());
+        }
+        let std::collections::btree_map::Entry::Vacant(entry) =
+            self.component.bindings.entry(S::ID)
+        else {
+            return Err(format!("{} published {} twice", manifest.id, S::ID).into());
+        };
+        entry.insert(Arc::new(Binding {
+            owner: manifest.clone(),
+            service: Box::new(service),
+        }));
+        Ok(())
+    }
+
+    /// Own a synchronous cleanup in the component, including failed startup.
+    pub fn defer(
+        &mut self,
+        cleanup: impl for<'call> FnOnce(CallContext<'call>) -> StartResult + Send + 'static,
+    ) {
+        self.component.cleanup.push(Box::new(cleanup));
+    }
+
+    fn context(&self) -> CallContext<'_> {
+        CallContext {
+            owner: &self.component.manifest,
+            bindings: self.bindings,
+        }
+    }
+}
+
+/// A service invocation's borrowed view of its declared dependencies.
+pub struct CallContext<'a> {
+    pub(crate) owner: &'a Manifest,
+    pub(crate) bindings: &'a Bindings,
+}
+
+impl CallContext<'_> {
+    /// Dispatch against the same service view as the outer call, including during drain.
+    pub fn with_dependency<S: Service, R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        if !self
+            .owner
+            .imports
+            .iter()
+            .any(|import| import.matches::<S>())
+        {
+            return Err(CallError::UndeclaredDependency {
+                component: self.owner.id,
+                service: S::ID,
+            });
+        }
+        invoke::<S, R>(self.bindings, run)
+    }
+}
+
+/// A callable handle bound to one committed assembly. The inner service is borrowed
+/// for each call, and the handle cannot keep a retired assembly alive.
+pub struct ServiceHandle<S> {
+    pub(crate) generation: Weak<Generation>,
+    pub(crate) marker: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S: Service> ServiceHandle<S> {
+    /// Start a service call if its assembly is still open to new work.
+    ///
+    /// The callback's result cannot borrow the service.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::{Service, ServiceHandle, ServiceId};
+    /// struct Text;
+    /// impl Service for Text {
+    ///     const ID: ServiceId = ServiceId { name: "text", major: 1 };
+    ///     type Api = String;
+    /// }
+    /// fn leak(handle: &ServiceHandle<Text>) -> &str {
+    ///     handle.call(|service, _| service.as_str()).unwrap()
+    /// }
+    /// ```
+    pub fn call<R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        let generation = self.generation.upgrade().ok_or(CallError::Retired)?;
+        let _admission = generation.admit()?;
+        invoke::<S, R>(&generation.bindings, run)
+    }
+}
+
+fn invoke<S: Service, R>(
+    bindings: &Bindings,
+    run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+) -> Result<R, CallError> {
+    let binding = bindings
+        .get(&S::ID)
+        .and_then(Weak::upgrade)
+        .ok_or(CallError::Unavailable(S::ID))?;
+    if !binding.matches::<S>() {
+        return Err(CallError::InterfaceMismatch(S::ID));
+    }
+    let api = binding
+        .service
+        .downcast_ref::<Box<S::Api>>()
+        .ok_or(CallError::InterfaceMismatch(S::ID))?;
+    Ok(run(
+        api,
+        CallContext {
+            owner: &binding.owner,
+            bindings,
+        },
+    ))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CallError {
+    Retired,
+    Unavailable(ServiceId),
+    InterfaceMismatch(ServiceId),
+    UndeclaredDependency {
+        component: &'static str,
+        service: ServiceId,
+    },
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retired => f.write_str("the assembly is retired"),
+            Self::Unavailable(service) => write!(f, "service {service} is unavailable"),
+            Self::InterfaceMismatch(service) => write!(f, "different Rust contract for {service}"),
+            Self::UndeclaredDependency { component, service } => {
+                write!(f, "{component} did not declare dependency {service}")
+            }
+        }
+    }
+}
+
+impl Error for CallError {}
