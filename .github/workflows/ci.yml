@@ -32,6 +32,11 @@ jobs:
         run: cargo +1.98.1 test --locked --all-targets
       - name: Compile documentation tests
         run: cargo +1.98.1 test --locked --doc
+      - name: Compose independently packaged native components
+        run: |
+          cargo +1.98.1 fmt --all --manifest-path verification/native-composition/Cargo.toml --check
+          cargo +1.98.1 clippy --locked --manifest-path verification/native-composition/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo +1.98.1 test --locked --manifest-path verification/native-composition/Cargo.toml --workspace
       - name: Run both native profiles
         run: |
           cargo +1.98.1 run --locked --example native_profiles

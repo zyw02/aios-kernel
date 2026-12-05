@@ -1,0 +1,9 @@
+[package]
+name = "composition-expanded-source"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+aios-kernel.workspace = true
+composition-contracts.workspace = true
