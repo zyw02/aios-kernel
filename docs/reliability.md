@@ -41,6 +41,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K26 | 大量挂起调用持续占用资源，或被拒绝的调用遗留额度 | 作用域与内核可限制在途顶层调用数。额度覆盖现行和退役修订，通过调用生命周期释放 | `scope_call_limit_counts_async_calls_through_retirement`、`kernel_call_limit_rolls_back_rejected_and_unwound_admissions` |
 | K27 | 批次校验失败留下部分声明，或准备中的组件读到不一致的清单和工厂 | 先在私有快照校验整个批次，再发布完整注册表。候选准备始终使用同一份注册快照 | `a_live_catalog_update_preserves_preparing_assemblies_and_registers_new_dependencies`、`failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog` |
 | K28 | 仍在使用的组件被撤销，或同名重新登记后沿用旧工厂和旧就绪状态 | 撤销前原子检查所有作用域持有关系。准备前复核工厂身份。撤销时废止待提交的旧可用性报告 | TLA+ `OutstandingWorkRetainsItsRegistration`，以及持有检查、旧报告和旧规划的 Rust 回归测试 |
+| K29 | 可选服务失效造成可降级组件停摆，或降级后仍绑定失效提供者 | 只沿必须依赖传播撤回。已进入的服务调用在访问可选依赖时继续检查可用性。重组按最新的实际依赖重建 | `optional_imports_allow_absence_and_check_selected_provider_versions`、`losing_an_optional_provider_preserves_admission_and_rebuilds_changed_bindings` |
 
 ## 形式化检查及范围
 

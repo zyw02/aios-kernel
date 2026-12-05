@@ -108,33 +108,60 @@ impl Export {
     }
 }
 
-/// A component's requirement for a service and its minimum compatible minor version.
+/// A component's declared dependency and its minimum compatible minor version.
 #[derive(Clone, Copy, Debug)]
-pub struct Import(Contract);
+pub struct Import {
+    contract: Contract,
+    required: bool,
+}
 
 impl Import {
     pub fn of<S: Service>(minimum_minor: u16) -> Self {
-        Self(Contract::of::<S>(None, minimum_minor))
+        Self {
+            contract: Contract::of::<S>(None, minimum_minor),
+            required: true,
+        }
     }
 
     pub fn named<S: Service>(name: &'static str, minimum_minor: u16) -> Self {
-        Self(Contract::of::<S>(Some(name), minimum_minor))
+        Self {
+            contract: Contract::of::<S>(Some(name), minimum_minor),
+            required: true,
+        }
+    }
+
+    pub fn optional<S: Service>(minimum_minor: u16) -> Self {
+        Self {
+            contract: Contract::of::<S>(None, minimum_minor),
+            required: false,
+        }
+    }
+
+    pub fn optional_named<S: Service>(name: &'static str, minimum_minor: u16) -> Self {
+        Self {
+            contract: Contract::of::<S>(Some(name), minimum_minor),
+            required: false,
+        }
     }
 
     pub fn id(self) -> ServiceId {
-        self.0.key.service
+        self.contract.key.service
     }
 
     pub fn key(self) -> ServiceKey {
-        self.0.key
+        self.contract.key
     }
 
     pub fn minimum_minor(self) -> u16 {
-        self.0.minor
+        self.contract.minor
+    }
+
+    pub fn is_required(self) -> bool {
+        self.required
     }
 
     pub(crate) fn matches<S: Service>(self, key: ServiceKey) -> bool {
-        self.0.key == key && self.0.marker == TypeId::of::<S>()
+        self.contract.key == key && self.contract.marker == TypeId::of::<S>()
     }
 }
 
@@ -183,6 +210,23 @@ impl Manifest {
         self
     }
 
+    /// Grant access to a compatible provider when selected and available.
+    pub fn uses_optional<S: Service>(mut self, minimum_minor: u16) -> Self {
+        self.imports.push(Import::optional::<S>(minimum_minor));
+        self
+    }
+
+    /// Grant access to a compatible named provider when selected and available.
+    pub fn uses_optional_named<S: Service>(
+        mut self,
+        name: &'static str,
+        minimum_minor: u16,
+    ) -> Self {
+        self.imports
+            .push(Import::optional_named::<S>(name, minimum_minor));
+        self
+    }
+
     pub fn emits<T: Topic>(mut self) -> Self {
         self.emits.push(TopicContract::of::<T>());
         self
@@ -227,7 +271,7 @@ impl Catalog {
             .exports
             .iter()
             .map(|export| export.0)
-            .chain(manifest.imports.iter().map(|import| import.0))
+            .chain(manifest.imports.iter().map(|import| import.contract))
         {
             let service = contract.key.service;
             if let Some(&(marker, registered_by)) = self
@@ -323,27 +367,30 @@ impl Catalog {
 
         let mut dependencies = BTreeMap::new();
         for (&component, manifest) in &manifests {
-            let mut upstream = BTreeSet::new();
-            for Import(required) in &manifest.imports {
-                let binding = bindings.get_mut(&required.key).ok_or_else(|| {
-                    AssemblyError::MissingService {
-                        component,
-                        service: required.key.service,
+            let mut upstream = DependencyEdges::new();
+            for &Import { contract, required } in &manifest.imports {
+                let Some(binding) = bindings.get_mut(&contract.key) else {
+                    if required {
+                        return Err(AssemblyError::MissingService {
+                            component,
+                            service: contract.key.service,
+                        }
+                        .with_name(contract.key.name));
                     }
-                    .with_name(required.key.name)
-                })?;
-                if binding.offered_minor < required.minor {
+                    continue;
+                };
+                if binding.offered_minor < contract.minor {
                     return Err(AssemblyError::VersionMismatch {
                         component,
                         provider: binding.provider,
-                        service: required.key.service,
-                        required_minor: required.minor,
+                        service: contract.key.service,
+                        required_minor: contract.minor,
                         offered_minor: binding.offered_minor,
                     }
-                    .with_name(required.key.name));
+                    .with_name(contract.key.name));
                 }
-                binding.record_consumer(component, required.minor);
-                upstream.insert(binding.provider);
+                binding.record_consumer(component, contract.minor, required);
+                *upstream.entry(binding.provider).or_default() |= required;
             }
             dependencies.insert(component, upstream);
         }
@@ -361,6 +408,7 @@ impl Catalog {
 pub struct ServiceConsumer {
     pub component: &'static str,
     pub required_minor: u16,
+    pub required: bool,
 }
 
 /// A resolved service contract and its declared consumers in one assembly.
@@ -381,26 +429,31 @@ impl ServiceBinding {
         }
     }
 
-    fn record_consumer(&mut self, component: &'static str, required_minor: u16) {
+    fn record_consumer(&mut self, component: &'static str, required_minor: u16, required: bool) {
         if let Some(last) = self
             .consumers
             .last_mut()
             .filter(|last| last.component == component)
         {
             last.required_minor = last.required_minor.max(required_minor);
+            last.required |= required;
         } else {
             self.consumers.push(ServiceConsumer {
                 component,
                 required_minor,
+                required,
             });
         }
     }
 }
 
+// Presence orders startup and cleanup. The value determines fault propagation.
+pub(crate) type DependencyEdges = BTreeMap<&'static str, bool>;
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Plan {
     ordered: Vec<&'static str>,
-    dependencies: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    dependencies: BTreeMap<&'static str, DependencyEdges>,
     bindings: Vec<ServiceBinding>,
 }
 
@@ -413,7 +466,7 @@ impl Plan {
         self.bindings.iter()
     }
 
-    pub(crate) fn dependencies(&self, component: &str) -> Option<&BTreeSet<&'static str>> {
+    pub(crate) fn dependencies(&self, component: &str) -> Option<&DependencyEdges> {
         self.dependencies.get(component)
     }
 
@@ -422,7 +475,7 @@ impl Plan {
         let mut pending = vec![component];
         while let Some(id) = pending.pop() {
             if closure.insert(id) {
-                pending.extend(self.dependencies[id].iter().copied());
+                pending.extend(self.dependencies[id].keys().copied());
             }
         }
         closure
@@ -436,8 +489,10 @@ impl Plan {
         let blocked: BTreeSet<_> = suspended.iter().map(|item| item.component).collect();
         self.ordered
             .retain(|component| !blocked.contains(component));
-        self.dependencies
-            .retain(|component, _| !blocked.contains(component));
+        self.dependencies.retain(|component, providers| {
+            providers.retain(|provider, _| !blocked.contains(provider));
+            !blocked.contains(component)
+        });
         self.bindings.retain_mut(|binding| {
             binding
                 .consumers
@@ -453,9 +508,10 @@ impl Plan {
         for &component in &self.ordered {
             let reason = if !available.contains(component) {
                 SuspensionReason::Unavailable
-            } else if let Some(&dependency) = self.dependencies[component]
+            } else if let Some(dependency) = self.dependencies[component]
                 .iter()
-                .find(|&provider| !eligible.contains(provider))
+                .filter_map(|(&provider, &required)| required.then_some(provider))
+                .find(|provider| !eligible.contains(provider))
             {
                 SuspensionReason::WaitingFor(dependency)
             } else {
@@ -481,7 +537,7 @@ pub enum SuspensionReason {
 }
 
 fn order(
-    dependencies: &BTreeMap<&'static str, BTreeSet<&'static str>>,
+    dependencies: &BTreeMap<&'static str, DependencyEdges>,
 ) -> Result<Vec<&'static str>, AssemblyError> {
     let mut consumers = BTreeMap::<_, Vec<_>>::new();
     let mut remaining = BTreeMap::new();
@@ -491,7 +547,7 @@ fn order(
         if providers.is_empty() {
             ready.insert(component);
         }
-        for &provider in providers {
+        for &provider in providers.keys() {
             consumers.entry(provider).or_default().push(component);
         }
     }
@@ -522,7 +578,7 @@ fn order(
             positions.insert(component, path.len());
             path.push(component);
             component = dependencies[component]
-                .iter()
+                .keys()
                 .copied()
                 .find(|provider| remaining[provider] > 0)
                 .expect("blocked component has an unresolved dependency");

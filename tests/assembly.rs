@@ -56,7 +56,8 @@ fn plan_orders_transitive_dependencies_independently_of_selection_order() {
             bindings[0].consumers,
             [ServiceConsumer {
                 component: "consumer",
-                required_minor: 0
+                required_minor: 0,
+                required: true,
             }]
         );
         assert_eq!(bindings[1].service, Store::ID);
@@ -66,7 +67,8 @@ fn plan_orders_transitive_dependencies_independently_of_selection_order() {
             bindings[1].consumers,
             [ServiceConsumer {
                 component: "index",
-                required_minor: 1
+                required_minor: 1,
+                required: true,
             }]
         );
     }
@@ -209,6 +211,34 @@ fn named_service_requirements_resolve_each_provider_and_version_separately() {
             }),
         }
     );
+}
+
+#[test]
+fn optional_imports_allow_absence_and_check_selected_provider_versions() {
+    let catalog = catalog([
+        Manifest::new("reader").uses_optional_named::<Store>("history", 1),
+        Manifest::new("history").provides_named::<Store>("history", 1),
+        Manifest::new("old-history").provides_named::<Store>("history", 0),
+    ]);
+    let standalone = catalog.plan(&["reader"]).unwrap();
+    assert_eq!(standalone.startup_order(), ["reader"]);
+    assert_eq!(standalone.bindings().len(), 0);
+
+    let connected = catalog.plan(&["reader", "history"]).unwrap();
+    assert_eq!(connected.startup_order(), ["history", "reader"]);
+    assert_eq!(
+        connected.bindings().next().unwrap().consumers,
+        [ServiceConsumer {
+            component: "reader",
+            required_minor: 1,
+            required: false
+        }]
+    );
+    assert!(matches!(
+        catalog.plan(&["reader", "old-history"]),
+        Err(AssemblyError::NamedService { name: "history", error })
+            if matches!(*error, AssemblyError::VersionMismatch { .. })
+    ));
 }
 
 #[test]

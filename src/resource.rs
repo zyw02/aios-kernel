@@ -83,7 +83,7 @@ impl Resources {
                 && plan
                     .dependencies(id)
                     .expect("selected component")
-                    .iter()
+                    .keys()
                     .all(|&provider| self.contains(provider))
             {
                 self.insert(instance.clone());

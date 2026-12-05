@@ -1042,6 +1042,111 @@ fn availability_changes_suspend_and_restore_transitive_dependents() {
 }
 
 #[test]
+fn losing_an_optional_provider_preserves_admission_and_rebuilds_changed_bindings() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(
+            Manifest::new("store")
+                .provides::<Store>(1)
+                .provides_named::<Store>("history", 1),
+            |ctx| {
+                ctx.publish::<Store>(Box::new("content".into()))?;
+                ctx.publish_named::<Store>("history", Box::new("historical".into()))
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .uses_optional::<Store>(1)
+                .provides::<View>(0),
+            |ctx| {
+                let size = match ctx.with_dependency::<Store, _>(|value, _| value.len()) {
+                    Ok(size) => size,
+                    Err(CallError::Unavailable(Store::ID)) => 0,
+                    Err(error) => return Err(error.into()),
+                };
+                ctx.publish::<View>(Box::new(size))
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("bridge")
+                .requires::<Store>(1)
+                .uses_optional_named::<Store>("history", 1)
+                .provides::<Bridge>(0),
+            |ctx| ctx.publish::<Bridge>(Box::new(())),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let selection = ["store", "bridge", "view"];
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &selection).unwrap()),
+        Ok(1)
+    );
+    let initial = kernel.registry("scope").unwrap();
+    let prior = kernel.service::<View>("scope").unwrap();
+    assert_eq!(prior.call(|value, _| *value), Ok(7));
+
+    let lost = kernel.begin_availability_observation(&initial).unwrap();
+    let status = kernel
+        .report_availability(lost, &["bridge", "view"])
+        .unwrap();
+    assert_eq!(status.components, ["view"]);
+    assert!(kernel.service::<Bridge>("scope").is_none());
+    assert_eq!(
+        prior.call(|_, ctx| ctx.with_dependency::<Store, _>(|_, _| ())),
+        Ok(Err(CallError::Withdrawn("store")))
+    );
+
+    let desired = selection.map(ComponentSelection::new);
+    let observed_loss = kernel.registry("scope").unwrap();
+    let fallback = kernel
+        .reconcile_recorded_at(&observed_loss, &desired)
+        .unwrap();
+    assert_eq!(fallback.revision, 3);
+    assert_eq!(
+        fallback.suspended,
+        [
+            Suspension {
+                component: "store",
+                reason: SuspensionReason::Unavailable
+            },
+            Suspension {
+                component: "bridge",
+                reason: SuspensionReason::WaitingFor("store")
+            },
+        ]
+    );
+    assert_eq!(prior.call(|_, _| ()), Err(CallError::Retired));
+    let degraded = kernel.service::<View>("scope").unwrap();
+    assert_eq!(degraded.call(|value, _| *value), Ok(0));
+
+    let current = kernel.registry("scope").unwrap();
+    let recovered = kernel.begin_availability_observation(&current).unwrap();
+    assert_eq!(
+        kernel
+            .report_availability(recovered, &selection)
+            .unwrap()
+            .revision,
+        3
+    );
+    let recovered = kernel.reconcile_recorded_at(&current, &desired).unwrap();
+    assert_eq!(recovered.revision, 4);
+    assert!(recovered.suspended.is_empty());
+    assert_eq!(degraded.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(7)
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+}
+
+#[test]
 fn observed_dependency_loss_revokes_callers_before_a_failing_replacement() {
     let mut builder = KernelBuilder::new();
     register_store(&mut builder, "store", "data");
