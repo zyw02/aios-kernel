@@ -1,6 +1,8 @@
+use std::future::{Future, pending, poll_fn};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
@@ -218,6 +220,194 @@ fn old_handle_rejects_new_calls_and_inflight_dependencies_keep_their_original_vi
     assert_eq!(report.pending, 0);
     assert_eq!(report.cleaned[0].revision, 1);
     assert!(report.cleaned[0].failures.is_empty());
+}
+
+#[test]
+fn async_calls_keep_their_original_named_dependency_during_reconfiguration() {
+    let mut builder = KernelBuilder::new();
+    for (id, value) in [("old", "old"), ("new", "new")] {
+        builder
+            .register(
+                Manifest::new(id).provides_named::<Store>("current", 1),
+                move |ctx| ctx.publish_named::<Store>("current", Box::new(value.into())),
+            )
+            .unwrap();
+    }
+    builder
+        .register(
+            Manifest::new("view")
+                .requires_named::<Store>("current", 1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(1)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["old", "view"]).unwrap()),
+        Ok(1)
+    );
+    let previous = kernel.service::<View>("scope").unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let resume = ready.clone();
+    let call = previous.call_async(move |value, call| {
+        Box::pin(async move {
+            poll_fn(|_| {
+                if resume.load(Ordering::Relaxed) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(*value, 1);
+            call.with_dependency_named_async::<Store, _>("current", |store, _| {
+                Box::pin(async move { store.clone() })
+            })
+            .await
+        })
+    });
+    fn assert_send<T: Send>(_: &T) {}
+    assert_send(&call);
+    let mut call = std::pin::pin!(call);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["new", "view"]).unwrap()),
+        Ok(2)
+    );
+    let report = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(report.pending_retirements[0].active_calls, 1);
+    assert_eq!(previous.call(|_, _| ()), Err(CallError::Retired));
+    let current = kernel.service_named::<Store>("scope", "current").unwrap();
+    assert_eq!(current.call(|store, _| store.clone()), Ok("new".into()));
+
+    ready.store(true, Ordering::Relaxed);
+    assert_eq!(
+        call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(Ok("old".into())))
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+}
+
+#[test]
+fn dropping_an_async_call_unpins_the_retiring_instance_after_dropping_its_future() {
+    struct Guard {
+        released: Arc<AtomicBool>,
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.entered.send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.released.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let released = Arc::new(AtomicBool::new(false));
+    let observed = released.clone();
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+            let observed = observed.clone();
+            ctx.defer(move |_| {
+                assert!(observed.load(Ordering::Relaxed));
+                Ok(())
+            });
+            ctx.publish::<Store>(Box::new("store".into()))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &["store"]).unwrap()),
+        Ok(1)
+    );
+    let handle = kernel.service::<Store>("scope").unwrap();
+    let mut waiting =
+        Box::pin(handle.call_async(|_, _| Box::pin(async { panic!("a retired call ran") })));
+    let (entered, dropping) = mpsc::channel();
+    let (resume, can_finish) = mpsc::channel();
+    let mut admitted = Box::pin(handle.call_async(move |_, _| {
+        Box::pin(async move {
+            let _guard = Guard {
+                released,
+                entered,
+                resume: can_finish,
+            };
+            pending::<()>().await;
+        })
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(admitted.as_mut().poll(&mut context).is_pending());
+    kernel.close_scope("scope");
+    assert_eq!(
+        waiting.as_mut().poll(&mut context),
+        Poll::Ready(Err(CallError::Retired))
+    );
+    std::thread::scope(|threads| {
+        let cancelling = threads.spawn(move || drop(admitted));
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        let report = kernel.collect_retired(Duration::ZERO);
+        assert_eq!(report.pending_retirements[0].active_calls, 1);
+        assert!(report.cleaned.is_empty());
+        resume.send(()).unwrap();
+        cancelling.join().unwrap();
+    });
+    let report = kernel.collect_retired(Duration::ZERO);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.closed_scopes[0].scope, "scope");
+    assert!(report.cleaned[0].failures.is_empty());
+}
+
+#[test]
+fn async_calls_cannot_enter_a_dependency_after_its_fault_is_reported() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "data");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(1)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let desired = ["store", "view"];
+    assert_eq!(
+        kernel.commit(kernel.prepare("scope", &desired).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    let handle = kernel.service::<View>("scope").unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let resume = ready.clone();
+    let mut call = std::pin::pin!(handle.call_async(move |_, call| {
+        Box::pin(async move {
+            poll_fn(|_| {
+                if resume.load(Ordering::Relaxed) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            call.with_dependency_async::<Store, _>(|_, _| {
+                Box::pin(async { panic!("entered a withdrawn dependency") })
+            })
+            .await
+        })
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    let report = kernel.begin_availability_observation(&snapshot).unwrap();
+    let status = kernel.report_availability(report, &[]).unwrap();
+    assert!(status.components.is_empty());
+    ready.store(true, Ordering::Relaxed);
+    assert_eq!(
+        call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(Err(CallError::Withdrawn("store"))))
+    );
 }
 
 #[test]

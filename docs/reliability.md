@@ -37,6 +37,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K22 | 延迟的健康报告覆盖更新的故障判断，或向同名新作用域写入旧运行实例的状态 | 报告凭据绑定原作用域及派发顺序。内核原子校验并应用报告，过期结果不更改可用集合 | `asynchronous_availability_rejects_delayed_results_without_stopping_healthy_services`、`availability_tickets_cannot_override_combined_reports_or_cross_scope_incarnations` |
 | K23 | 目标组件在候选准备期间失效后恢复，导致故障前的实例发布，或恢复后的组件被旧降级计划遗漏 | 记录目标组件的可用性变化，在启动边界和提交时重新校验。按最新记录重新计算可运行子集 | TLA+ `PublishingUsesCurrentAvailability`、`latest_availability_blocks_prepared_components_even_without_an_active_assembly`、`recorded_reconciliation_rejects_a_plan_when_a_suspended_component_recovers` |
 | K24 | 同接口的命名服务被错误绑定，或组件借接口相同调用未声明的名称 | 用接口与名称一起校验发布、版本、准入和实例。保留同一接口的公共 Rust 契约 | `named_service_requirements_resolve_each_provider_and_version_separately`、`named_services_share_an_interface_and_switch_independent_bindings`、`a_factory_must_publish_the_exact_named_address_it_declared` |
+| K25 | 异步挂起和取消过程中提前清理依赖，或调用恢复后进入已撤回的依赖 | 从首次成功准入到回调 Future 完成析构持续持有调用视图。每次进入依赖重新检查可用性 | `async_calls_keep_their_original_named_dependency_during_reconfiguration`、`dropping_an_async_call_unpins_the_retiring_instance_after_dropping_its_future`、`async_calls_cannot_enter_a_dependency_after_its_fault_is_reported`，以及异步借用逃逸的编译失败测试 |
 
 ## 形式化检查及范围
 

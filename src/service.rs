@@ -2,13 +2,17 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::runtime::{Generation, State};
+use crate::runtime::{Admission, Generation, State};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
 pub type StartResult = Result<(), ComponentError>;
+/// An asynchronous operation that may borrow its service for one admitted call.
+pub type ServiceFuture<'call, R> = Pin<Box<dyn Future<Output = R> + Send + 'call>>;
 pub(crate) type Cleanup = Box<dyn for<'call> FnOnce(CallContext<'call>) -> StartResult + Send>;
 pub(crate) type Bindings = BTreeMap<ServiceKey, Weak<Binding>>;
 
@@ -27,6 +31,32 @@ impl Binding {
 
     pub(crate) fn component(&self) -> &'static str {
         self.owner.id
+    }
+
+    fn invocation<'call, S: Service>(
+        &'call self,
+        bindings: &'call Bindings,
+        generation: Option<&'call Arc<Generation>>,
+        key: ServiceKey,
+    ) -> Result<(&'call S::Api, CallContext<'call>), CallError> {
+        if !self.matches::<S>(key) {
+            return Err(CallError::InterfaceMismatch(key.service).with_name(key.name));
+        }
+        if let Some(generation) = generation {
+            generation.provider_available(self.component())?;
+        }
+        let api = self
+            .service
+            .downcast_ref::<Box<S::Api>>()
+            .ok_or_else(|| CallError::InterfaceMismatch(key.service).with_name(key.name))?;
+        Ok((
+            api,
+            CallContext {
+                owner: &self.owner,
+                bindings,
+                generation,
+            },
+        ))
     }
 }
 
@@ -156,6 +186,41 @@ impl CallContext<'_> {
         key: ServiceKey,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
+        let binding = self.dependency::<S>(key)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, key)?;
+        Ok(run(api, context))
+    }
+
+    /// Await a declared dependency while keeping the outer call's service view.
+    pub async fn with_dependency_async<S: Service, R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        self.with_dependency_key_async::<S, R>(ServiceKey::unnamed(S::ID), run)
+            .await
+    }
+
+    /// Await a named dependency while keeping the outer call's service view.
+    pub async fn with_dependency_named_async<S: Service, R>(
+        &self,
+        name: &'static str,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        self.with_dependency_key_async::<S, R>(ServiceKey::named(S::ID, name), run)
+            .await
+    }
+
+    async fn with_dependency_key_async<S: Service, R>(
+        &self,
+        key: ServiceKey,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        let binding = self.dependency::<S>(key)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, key)?;
+        Ok(run(api, context).await)
+    }
+
+    fn dependency<S: Service>(&self, key: ServiceKey) -> Result<Arc<Binding>, CallError> {
         if !self
             .owner
             .imports
@@ -168,7 +233,7 @@ impl CallContext<'_> {
             }
             .with_name(key.name));
         }
-        invoke::<S, R>(self.bindings, self.generation, key, run)
+        resolve_binding(self.bindings, key)
     }
 
     /// Run owned background work under the calling component. Tasks are admitted
@@ -213,46 +278,58 @@ impl<S: Service> ServiceHandle<S> {
         &self,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
-        let state = self.state.upgrade().ok_or(CallError::Retired)?;
-        let admission =
-            state
-                .lock()
-                .expect("kernel state")
-                .admit(&self.scope, self.key, &self.expected)?;
-        drop(state);
+        let admission = self.admit()?;
         let generation = admission.generation();
-        invoke::<S, R>(&generation.bindings, Some(generation), self.key, run)
+        let binding = resolve_binding(&generation.bindings, self.key)?;
+        let (api, context) =
+            binding.invocation::<S>(&generation.bindings, Some(generation), self.key)?;
+        Ok(run(api, context))
+    }
+
+    /// Await a service call on the host's executor. The first poll attempts
+    /// admission. The call holds its view until its callback future completes
+    /// or has been dropped.
+    ///
+    /// ```compile_fail
+    /// use aios_kernel::{Service, ServiceHandle, ServiceId};
+    /// struct Text;
+    /// impl Service for Text {
+    ///     const ID: ServiceId = ServiceId { name: "text", major: 1 };
+    ///     type Api = String;
+    /// }
+    /// async fn leak(handle: &ServiceHandle<Text>) -> &str {
+    ///     handle
+    ///         .call_async(|service, _| Box::pin(async move { service.as_str() }))
+    ///         .await
+    ///         .unwrap()
+    /// }
+    /// ```
+    pub async fn call_async<R>(
+        &self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
+    ) -> Result<R, CallError> {
+        let admission = self.admit()?;
+        let generation = admission.generation();
+        let binding = resolve_binding(&generation.bindings, self.key)?;
+        let (api, context) =
+            binding.invocation::<S>(&generation.bindings, Some(generation), self.key)?;
+        Ok(run(api, context).await)
+    }
+
+    fn admit(&self) -> Result<Admission, CallError> {
+        let state = self.state.upgrade().ok_or(CallError::Retired)?;
+        state
+            .lock()
+            .expect("kernel state")
+            .admit(&self.scope, self.key, &self.expected)
     }
 }
 
-fn invoke<S: Service, R>(
-    bindings: &Bindings,
-    generation: Option<&Arc<Generation>>,
-    key: ServiceKey,
-    run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
-) -> Result<R, CallError> {
-    let binding = bindings
+fn resolve_binding(bindings: &Bindings, key: ServiceKey) -> Result<Arc<Binding>, CallError> {
+    bindings
         .get(&key)
         .and_then(Weak::upgrade)
-        .ok_or_else(|| CallError::Unavailable(key.service).with_name(key.name))?;
-    if !binding.matches::<S>(key) {
-        return Err(CallError::InterfaceMismatch(key.service).with_name(key.name));
-    }
-    if let Some(generation) = generation {
-        generation.provider_available(binding.component())?;
-    }
-    let api = binding
-        .service
-        .downcast_ref::<Box<S::Api>>()
-        .ok_or_else(|| CallError::InterfaceMismatch(key.service).with_name(key.name))?;
-    Ok(run(
-        api,
-        CallContext {
-            owner: &binding.owner,
-            bindings,
-            generation,
-        },
-    ))
+        .ok_or_else(|| CallError::Unavailable(key.service).with_name(key.name))
 }
 
 #[derive(Debug, Eq, PartialEq)]
