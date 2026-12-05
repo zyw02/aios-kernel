@@ -67,6 +67,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K52 | 等待异步替代服务就绪或取消时，故障服务仍可接纳调用或重新可见 | 先应用可用性并撤回故障分支，再等待私有启动。撤回生效后不随候选撤销。重试校验快照并按最新可用性重新解析依赖 | `async_reconcile_withdraws_faults_before_waiting_for_a_private_replacement` |
 | K53 | 宿主低估新旧实例共存需要的名额，或把预览的容量当成已获得的名额 | 预览显示额外实例需求及观测到的额度。实际准备和提交各自检查当时用量。回收归还额度后，仍在有效修订上的预览可以使用 | `previews_match_instance_changes_without_starting_or_reserving_components` 和 `preview_reports_capacity_without_reserving_it_or_requiring_a_new_revision` |
 | K54 | 宿主把计划移除的实例视为已释放资源，或把未发现冲突的预览视为已预留资源 | 预览和实际预留读取同一张占用表，包含私有启动、退役和清理失败尚未解除的占用。实际预留重新检查全部声明 | `preview_reports_exclusive_conflicts_from_start_through_retirement` 和 `failed_exclusive_cleanup_can_only_be_released_by_the_matching_observation` |
+| K55 | 两个产品的服务地址与修订号相同，或关停后同名重建，导致旧引用操作了另一个实例 | 快照操作校验作用域身份和修订。调用只接纳句柄绑定的当前服务实例，已接纳的调用排空之前保留原作用域 | TLA+ `ScopedBindings` 和 `reopening_one_product_scope_preserves_the_others_bindings_and_rejects_old_authority` |
 
 ## 形式化检查及范围
 
@@ -92,7 +93,9 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 
 `verification/StartupWake.tla` 有两个候选和两个作用域。两个候选可同处一个作用域，也可各处一个作用域。模型区分登记唤醒、初始化 Future 轮询、挂起、投递唤醒与回收，允许至多三次关停、修订推进或目标可用性变化。TLC 检查失效等待必有可投递的唤醒，同时检查无关变化不会唤醒仍有效的候选。在已进入的轮询能返回、唤醒会投递、宿主会调度且清理能完成的假设下，检查启动中失效的候选最终释放占用。Rust 并发测试另外验证唤醒发生在原轮询返回前的资源持有与回收。
 
-GitHub Actions 使用 `verification/check.sh` 执行十一套模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
+`verification/ScopedBindings.tla` 有两个产品作用域，共用同一个服务地址。每个名称最多打开两次，每次最多提交两个修订。模型允许提交时留用或替换服务、从快照取得句柄、接纳调用、关停及同名重建相互交错。TLC 检查快照必须匹配当前作用域身份和修订，句柄只能进入原有绑定，排空前不可回收作用域，以及一个作用域的变更保持另一作用域的绑定。Rust 回归用同一组件 ID 和服务地址，在不同作用域运行各自的实例，并覆盖关停期间的真实异步调用、同名重建后的旧权限及邻居的服务与事件连续性。
+
+GitHub Actions 使用 `verification/check.sh` 执行十二套模型。[TLC 项目说明](https://github.com/tlaplus/tlaplus)
 
 模型抽象了 Rust 任务与锁的细节，协议检查由 Rust 集成测试和编译失败测试补充。活性、内存上限、崩溃恢复和目标设备性能分别依赖对应的实现与验证证据。组件或硬件故障的处理边界随产品安全要求继续细化。
 

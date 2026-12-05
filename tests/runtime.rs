@@ -8,7 +8,7 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CapacityBlocker, CleanupFailure,
     CommitError, ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch,
-    ExclusiveResourceConflict, Kernel, KernelBuilder, Manifest, OpenScopeError,
+    EventError, ExclusiveResourceConflict, Kernel, KernelBuilder, Manifest, OpenScopeError,
     PreparationCancellation, PrepareError, ReconcileError, RestartReason, ScopeChange,
     ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference,
     StaleRegistry, Suspension, SuspensionReason, UnregisterError,
@@ -1851,6 +1851,140 @@ fn registry_lookup_uses_the_inspected_revision_and_scope_incarnation() {
     ));
     assert_eq!(kernel.close_scope_at(&before), Err(StaleRegistry));
     assert_eq!(kernel.status("main").components, ["old"]);
+}
+
+#[test]
+fn reopening_one_product_scope_preserves_the_others_bindings_and_rejects_old_authority() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register_configured(
+            Manifest::new("store").provides::<Store>(1),
+            |ctx, value: &String| ctx.publish::<Store>(Box::new(value.clone())),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let original = [ComponentSelection::configured("store", String::from("old"))];
+    let neighbor = [ComponentSelection::configured(
+        "store",
+        String::from("neighbor"),
+    )];
+    for (scope, selected) in [("reset", &original), ("neighbor", &neighbor)] {
+        kernel.open_scope(scope, ScopeLimits::default()).unwrap();
+        assert_eq!(
+            kernel.commit(kernel.prepare_configured(scope, selected).unwrap()),
+            Ok(1)
+        );
+    }
+    let before = kernel.registry("reset").unwrap();
+    let old = kernel.service_at::<Store>(&before).unwrap().unwrap();
+    let neighbor = kernel.service::<Store>("neighbor").unwrap();
+    let (_, mut old_events) = kernel.subscribe("reset");
+    let (_, mut neighbor_events) = kernel.subscribe("neighbor");
+    assert_eq!(old.call(|value, _| value.clone()), Ok("old".into()));
+    assert_eq!(
+        neighbor.call(|value, _| value.clone()),
+        Ok("neighbor".into())
+    );
+
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured_at(&before, &original).unwrap()),
+        Ok(2)
+    );
+    assert!(matches!(
+        kernel.service_at::<Store>(&before),
+        Err(StaleRegistry)
+    ));
+    let after_retention = kernel.registry("reset").unwrap();
+    assert_eq!(after_retention.components[0].activation_revision, 1);
+    let finished = Arc::new(AtomicBool::new(false));
+    let ready = finished.clone();
+    let mut in_flight = Box::pin(old.call_async(move |value, _| {
+        Box::pin(poll_fn(move |_| {
+            if ready.load(Ordering::Relaxed) {
+                Poll::Ready(value.clone())
+            } else {
+                Poll::Pending
+            }
+        }))
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(in_flight.as_mut().poll(&mut context).is_pending());
+    assert!(matches!(
+        kernel.close_scope_at(&after_retention),
+        Ok(ScopeClosure::Draining { .. })
+    ));
+    assert_eq!(old.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(
+        kernel.poll_events(&mut old_events),
+        Err(EventError::ScopeClosed)
+    );
+    let draining = kernel
+        .collect_scope_retired_at(&before, Duration::ZERO)
+        .unwrap();
+    assert_eq!(draining.pending, 1);
+    assert_eq!(draining.pending_retirements[0].active_calls, 1);
+    assert!(matches!(
+        kernel.open_scope("reset", ScopeLimits::default()),
+        Err(OpenScopeError::NameInUse(_))
+    ));
+    assert_eq!(
+        neighbor.call(|value, _| value.clone()),
+        Ok("neighbor".into())
+    );
+    finished.store(true, Ordering::Relaxed);
+    assert_eq!(
+        in_flight.as_mut().poll(&mut context),
+        Poll::Ready(Ok("old".into()))
+    );
+    let closed = kernel
+        .collect_scope_retired_at(&before, Duration::ZERO)
+        .unwrap();
+    assert_eq!(closed.pending, 0);
+    assert_eq!(closed.closed_scopes[0].scope, "reset");
+
+    let replacement = [ComponentSelection::configured("store", String::from("new"))];
+    kernel.open_scope("reset", ScopeLimits::default()).unwrap();
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("reset", &replacement).unwrap()),
+        Ok(1)
+    );
+    let current = kernel.registry("reset").unwrap();
+    assert_eq!(current.revision(), before.revision());
+    assert_eq!(current.components, before.components);
+    assert_eq!(old.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(
+        kernel.poll_events(&mut old_events),
+        Err(EventError::ScopeClosed)
+    );
+    assert!(matches!(
+        kernel.service_at::<Store>(&before),
+        Err(StaleRegistry)
+    ));
+    assert!(matches!(
+        kernel.preview_configured_at(&before, &original),
+        Err(PrepareError::StaleRegistry)
+    ));
+    assert_eq!(kernel.close_scope_at(&before), Err(StaleRegistry));
+    assert!(matches!(
+        kernel.collect_scope_retired_at(&before, Duration::ZERO),
+        Err(StaleRegistry)
+    ));
+    assert_eq!(
+        kernel
+            .service_at::<Store>(&current)
+            .unwrap()
+            .unwrap()
+            .call(|value, _| value.clone()),
+        Ok("new".into())
+    );
+    assert_eq!(
+        neighbor.call(|value, _| value.clone()),
+        Ok("neighbor".into())
+    );
+    assert_eq!(
+        kernel.poll_events(&mut neighbor_events),
+        Ok(EventBatch::Events(vec![]))
+    );
 }
 
 #[test]
