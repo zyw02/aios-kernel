@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
-use std::task::Waker;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use crate::availability::{Availability, AvailabilityBasis};
-use crate::component_batch::{Factory, FactoryRegistration};
-use crate::configuration::Configurations;
-use crate::exclusive::ExclusiveResources;
+use crate::component_batch::{Factory, FactoryRegistration, FactoryStart};
+use crate::configuration::{Configuration, Configurations};
+use crate::exclusive::{ExclusiveLease, ExclusiveResources};
 use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
 use crate::preparation_cancellation::PreparationAttempt;
 use crate::quota::{InstancePermits, Permit, Quota, ScopeLimits};
@@ -101,6 +102,33 @@ impl KernelBuilder {
         start: impl for<'a> Fn(&mut StartContext<'a>, &C) -> StartResult + Send + Sync + 'static,
     ) -> Result<(), AssemblyError> {
         self.components.register_configured(manifest, start)
+    }
+
+    pub fn register_async(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'call, 'context> Fn(
+            &'call mut StartContext<'context>,
+        ) -> ServiceFuture<'call, StartResult>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), AssemblyError> {
+        self.components.register_async(manifest, start)
+    }
+
+    pub fn register_configured_async<C: Send + Sync + 'static>(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'call, 'context> Fn(
+            &'call mut StartContext<'context>,
+            &'call C,
+        ) -> ServiceFuture<'call, StartResult>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), AssemblyError> {
+        self.components.register_configured_async(manifest, start)
     }
 
     /// Number of recent commit events retained for each scope. Defaults to 32.
@@ -1005,6 +1033,23 @@ impl Kernel {
         self.prepare_selection(scope, selected, None, Some(cancellation.begin()?))
     }
 
+    /// Prepare synchronous and asynchronous components on the caller's executor.
+    /// The first poll reserves capacity. Dropping the future discards its private
+    /// work. A cancellation control can wake a suspended startup and report cleanup.
+    pub async fn prepare_configured_async(
+        &self,
+        scope: &str,
+        selected: &[ComponentSelection<'_>],
+        cancellation: Option<&PreparationCancellation>,
+    ) -> Result<Prepared, PrepareError> {
+        let cancellation = cancellation
+            .map(PreparationCancellation::begin)
+            .transpose()?;
+        let (selection, preparation) = self.reserve_selection(scope, selected, None)?;
+        self.prepare_plan_async(scope, selection, preparation, cancellation, true)
+            .await
+    }
+
     /// Prepare a configured selection only if the inspected scope is still current.
     pub fn prepare_configured_at(
         &self,
@@ -1070,11 +1115,33 @@ impl Kernel {
         self.prepare_preview_selection(preview, Some(cancellation.begin()?))
     }
 
+    /// Prepare exactly the inspected selection on the caller's executor.
+    pub async fn prepare_preview_async(
+        &self,
+        preview: AssemblyPreview,
+        cancellation: Option<&PreparationCancellation>,
+    ) -> Result<Prepared, PrepareError> {
+        let cancellation = cancellation
+            .map(PreparationCancellation::begin)
+            .transpose()?;
+        let (scope, selection, preparation) = self.reserve_preview(preview)?;
+        self.prepare_plan_async(&scope, selection, preparation, cancellation, true)
+            .await
+    }
+
     fn prepare_preview_selection(
         &self,
         preview: AssemblyPreview,
         cancellation: Option<PreparationAttempt>,
     ) -> Result<Prepared, PrepareError> {
+        let (scope, selection, preparation) = self.reserve_preview(preview)?;
+        self.prepare_plan(&scope, selection, preparation, cancellation)
+    }
+
+    fn reserve_preview(
+        &self,
+        preview: AssemblyPreview,
+    ) -> Result<(String, ResolvedSelection, Preparation), PrepareError> {
         let AssemblyPreview {
             scope: name,
             base_revision,
@@ -1116,7 +1183,7 @@ impl Kernel {
             };
             self.reserve_preparation(&mut state, &name, &selection, Some(availability))?
         };
-        self.prepare_plan(&name, selection, preparation, cancellation)
+        Ok((name, selection, preparation))
     }
 
     fn prepare_selection(
@@ -1126,6 +1193,16 @@ impl Kernel {
         snapshot: Option<&RegistrySnapshot>,
         cancellation: Option<PreparationAttempt>,
     ) -> Result<Prepared, PrepareError> {
+        let (selection, preparation) = self.reserve_selection(scope, selected, snapshot)?;
+        self.prepare_plan(scope, selection, preparation, cancellation)
+    }
+
+    fn reserve_selection(
+        &self,
+        scope: &str,
+        selected: &[ComponentSelection<'_>],
+        snapshot: Option<&RegistrySnapshot>,
+    ) -> Result<(ResolvedSelection, Preparation), PrepareError> {
         let selection = Self::resolve_selection(&self.registered_components(), selected)?;
         let preparation = {
             let mut state = self.state.lock().expect("kernel state");
@@ -1139,7 +1216,7 @@ impl Kernel {
             }
             self.reserve_preparation(&mut state, scope, &selection, None)?
         };
-        self.prepare_plan(scope, selection, preparation, cancellation)
+        Ok((selection, preparation))
     }
 
     fn reserve_preparation(
@@ -1318,8 +1395,32 @@ impl Kernel {
         &self,
         scope: &str,
         selection: ResolvedSelection,
+        preparation: Preparation,
+        cancellation: Option<PreparationAttempt>,
+    ) -> Result<Prepared, PrepareError> {
+        let mut operation = std::pin::pin!(self.prepare_plan_async(
+            scope,
+            selection,
+            preparation,
+            cancellation,
+            false
+        ));
+        match operation
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("synchronous preparation suspended"),
+        }
+    }
+
+    async fn prepare_plan_async(
+        &self,
+        scope: &str,
+        selection: ResolvedSelection,
         mut preparation: Preparation,
         cancellation: Option<PreparationAttempt>,
+        allow_async: bool,
     ) -> Result<Prepared, PrepareError> {
         let ResolvedSelection {
             plan,
@@ -1333,6 +1434,14 @@ impl Kernel {
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
         preparation.check_current(cancellation.as_ref())?;
+        if !allow_async
+            && let Some(&id) = plan.startup_order().iter().find(|&&id| {
+                !preparation.resources.contains(id)
+                    && matches!(&factories[id].start, FactoryStart::Async(_))
+            })
+        {
+            return Err(PrepareError::AsyncStartupRequired(id));
+        }
         let requested = plan.startup_order().len() - preparation.resources.len();
         let local = preparation
             .instance_quota
@@ -1373,7 +1482,6 @@ impl Kernel {
             }
             preparation.continue_starting(&mut tasks, cancellation.as_ref())?;
             let manifest = Arc::new(catalog.manifest(id).expect("registered component").clone());
-            let mut component = Started::new(manifest.clone());
             let events = ComponentEvents {
                 owner: Arc::new(TaskOwner::new(
                     manifest.clone(),
@@ -1383,55 +1491,74 @@ impl Kernel {
                     event_scope.clone(),
                 )),
             };
-            let start = &factories[id];
+            let start = &factories[id].start;
             let configuration = configurations.get(id);
             let mut lease = leases.remove(id);
             if let Some(lease) = &mut lease {
                 // Once startup can affect the resource, release requires cleanup.
                 lease.require_cleanup();
             }
-            let result = run_component(|| {
-                (start.start)(
-                    &mut StartContext {
-                        bindings: &preparation.resources.bindings,
-                        component: &mut component,
-                        events: &events,
-                        task_pool: &preparation.task_pool,
-                        pending_tasks: &mut tasks,
-                        preparation: cancellation.as_ref(),
-                    },
+            let result = {
+                let mut starting = StartingInstance {
+                    resources: &mut preparation.resources,
+                    component: Some(Started::new(manifest)),
+                    events,
                     configuration,
-                )
-            });
-            let result = result.and_then(|()| {
-                for export in &manifest.exports {
-                    let service = export.key();
-                    if !component.bindings.contains_key(&service) {
-                        return Err(format!("declared service {service} was not published"));
+                    lease,
+                    capacity: Some(instances.take_one()),
+                    disposal_failure: None,
+                };
+                let result = {
+                    let (mut context, disposal_failure) =
+                        starting.context(&preparation.task_pool, &mut tasks, cancellation.as_ref());
+                    match start {
+                        FactoryStart::Sync(start) => {
+                            run_component(|| start(&mut context, configuration))
+                                .map_err(StartupFailure::Component)
+                        }
+                        FactoryStart::Async(start) => {
+                            match run_component(|| Ok(start(&mut context, configuration))) {
+                                Ok(future) => {
+                                    drive_startup(
+                                        future,
+                                        cancellation.as_ref(),
+                                        disposal_failure,
+                                        || {
+                                            preparation.permit.check_current(
+                                                preparation.base_revision,
+                                                &preparation.availability,
+                                                cancellation.as_ref(),
+                                            )
+                                        },
+                                    )
+                                    .await
+                                }
+                                Err(reason) => Err(StartupFailure::Component(reason)),
+                            }
+                        }
                     }
+                };
+                result.and_then(|()| starting.check_exports())
+            };
+            match result {
+                Ok(()) => {}
+                Err(StartupFailure::Interrupted(cause)) => {
+                    return Err(preparation.interrupt(&mut tasks, *cause));
                 }
-                Ok(())
-            });
-            preparation.resources.start(
-                component,
-                events.owner,
-                configuration,
-                lease,
-                instances.take_one(),
-            );
-            if let Err(reason) = result {
-                if cancellation
-                    .as_ref()
-                    .is_some_and(PreparationAttempt::is_cancelled)
-                {
-                    return Err(preparation.interrupt(&mut tasks, PrepareError::Cancelled));
+                Err(StartupFailure::Component(reason)) => {
+                    if cancellation
+                        .as_ref()
+                        .is_some_and(PreparationAttempt::is_cancelled)
+                    {
+                        return Err(preparation.interrupt(&mut tasks, PrepareError::Cancelled));
+                    }
+                    drop(tasks);
+                    return Err(PrepareError::Component {
+                        id,
+                        reason,
+                        cleanup: preparation.resources.finish(),
+                    });
                 }
-                drop(tasks);
-                return Err(PrepareError::Component {
-                    id,
-                    reason,
-                    cleanup: preparation.resources.finish(),
-                });
             }
         }
 
@@ -2036,6 +2163,143 @@ pub enum RestartReason {
     DependencyRestarted(&'static str),
 }
 
+// Insert even a partially started instance into the private resources. The
+// startup future is disposed before this guard, so deferred cleanups still
+// have access to dependencies and reservations when preparation is dropped.
+struct StartingInstance<'a> {
+    resources: &'a mut Resources,
+    component: Option<Started>,
+    events: ComponentEvents,
+    configuration: Option<&'a Configuration>,
+    lease: Option<ExclusiveLease>,
+    capacity: Option<InstancePermits>,
+    disposal_failure: Option<String>,
+}
+
+impl StartingInstance<'_> {
+    fn context<'a>(
+        &'a mut self,
+        task_pool: &'a Arc<TaskPool>,
+        tasks: &'a mut PendingTasks,
+        cancellation: Option<&'a PreparationAttempt>,
+    ) -> (StartContext<'a>, &'a mut Option<String>) {
+        (
+            StartContext {
+                bindings: &self.resources.bindings,
+                component: self.component.as_mut().expect("starting component"),
+                events: &self.events,
+                task_pool,
+                pending_tasks: tasks,
+                preparation: cancellation,
+            },
+            &mut self.disposal_failure,
+        )
+    }
+
+    fn check_exports(&self) -> Result<(), StartupFailure> {
+        let component = self.component.as_ref().expect("starting component");
+        for export in &component.manifest.exports {
+            let service = export.key();
+            if !component.bindings.contains_key(&service) {
+                return Err(StartupFailure::Component(format!(
+                    "declared service {service} was not published"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StartingInstance<'_> {
+    fn drop(&mut self) {
+        let mut component = self.component.take().expect("starting component");
+        if let Some(reason) = self.disposal_failure.take() {
+            // Record the failed Future destructor with its other cleanup
+            // results so exclusive resources remain quarantined.
+            component
+                .cleanup
+                .push(Box::new(move |_| Err(reason.into())));
+        }
+        self.resources.start(
+            component,
+            self.events.owner.clone(),
+            self.configuration,
+            self.lease.take(),
+            self.capacity.take().expect("starting instance capacity"),
+        );
+    }
+}
+
+enum StartupFailure {
+    Component(String),
+    Interrupted(Box<PrepareError>),
+}
+
+struct StartupOperation<'call, 'record> {
+    future: Option<ServiceFuture<'call, StartResult>>,
+    disposal_failure: &'record mut Option<String>,
+}
+
+impl StartupOperation<'_, '_> {
+    fn dispose(&mut self) {
+        if let Some(future) = self.future.take()
+            && let Err(reason) = run_component(|| {
+                drop(future);
+                Ok(())
+            })
+        {
+            *self.disposal_failure = Some(reason);
+        }
+    }
+}
+
+impl Drop for StartupOperation<'_, '_> {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+async fn drive_startup(
+    future: ServiceFuture<'_, StartResult>,
+    cancellation: Option<&PreparationAttempt>,
+    disposal_failure: &mut Option<String>,
+    check_current: impl Fn() -> Result<(), PrepareError>,
+) -> Result<(), StartupFailure> {
+    let mut operation = StartupOperation {
+        future: Some(future),
+        disposal_failure,
+    };
+    let wake = cancellation.map(PreparationAttempt::wake_on_cancel);
+    let outcome = poll_fn(|cx| {
+        let current = wake.as_ref().map_or(Ok(()), |wake| wake.check(cx.waker()));
+        if let Err(cause) = current.and_then(|()| check_current()) {
+            return Poll::Ready(Err(cause));
+        }
+        let step = run_component(|| {
+            let future = operation.future.as_mut().expect("starting future");
+            match future.as_mut().poll(cx) {
+                Poll::Pending => Ok(Poll::Pending),
+                Poll::Ready(result) => result.map(Poll::Ready),
+            }
+        });
+        match step {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => Poll::Ready(Ok(Ok(()))),
+            Err(reason) => Poll::Ready(Ok(Err(reason))),
+        }
+    })
+    .await;
+    drop(wake);
+    operation.dispose();
+    match outcome {
+        Ok(Ok(())) if operation.disposal_failure.is_some() => Err(StartupFailure::Component(
+            "asynchronous startup future failed during disposal".into(),
+        )),
+        Ok(result) => result.map_err(StartupFailure::Component),
+        Err(cause) => Err(StartupFailure::Interrupted(Box::new(cause))),
+    }
+}
+
 struct Preparation {
     base_revision: u64,
     serial: u64,
@@ -2071,25 +2335,8 @@ impl Preparation {
     }
 
     fn check_current(&self, cancellation: Option<&PreparationAttempt>) -> Result<(), PrepareError> {
-        if cancellation.is_some_and(PreparationAttempt::is_cancelled) {
-            return Err(PrepareError::Cancelled);
-        }
-        let permit = &self.permit;
-        let state = permit.state.upgrade().expect("owning kernel");
-        let state = state.lock().expect("kernel state");
-        let scope = &state.scopes[&permit.scope];
-        scope.check_open(&permit.scope)?;
-        if let Some(id) = scope.availability.changed_component(&self.availability) {
-            return Err(PrepareError::AvailabilityChanged(id));
-        }
-        let current = scope.revision();
-        if current != self.base_revision {
-            return Err(PrepareError::Stale {
-                expected: self.base_revision,
-                current,
-            });
-        }
-        Ok(())
+        self.permit
+            .check_current(self.base_revision, &self.availability, cancellation)
     }
 }
 
@@ -2097,6 +2344,34 @@ struct PreparationPermit {
     state: Weak<Mutex<State>>,
     scope: String,
     components: Vec<&'static str>,
+}
+
+impl PreparationPermit {
+    fn check_current(
+        &self,
+        base_revision: u64,
+        availability: &AvailabilityBasis,
+        cancellation: Option<&PreparationAttempt>,
+    ) -> Result<(), PrepareError> {
+        if cancellation.is_some_and(PreparationAttempt::is_cancelled) {
+            return Err(PrepareError::Cancelled);
+        }
+        let state = self.state.upgrade().expect("owning kernel");
+        let state = state.lock().expect("kernel state");
+        let scope = &state.scopes[&self.scope];
+        scope.check_open(&self.scope)?;
+        if let Some(id) = scope.availability.changed_component(availability) {
+            return Err(PrepareError::AvailabilityChanged(id));
+        }
+        let current = scope.revision();
+        if current != base_revision {
+            return Err(PrepareError::Stale {
+                expected: base_revision,
+                current,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PreparationPermit {
@@ -2516,6 +2791,7 @@ pub enum PrepareError {
     Plan(AssemblyError),
     Cancelled,
     CancellationAlreadyUsed,
+    AsyncStartupRequired(&'static str),
     StaleRegistry,
     Stale {
         expected: u64,
@@ -2575,6 +2851,12 @@ impl fmt::Display for PrepareError {
             Self::Cancelled => f.write_str("the assembly preparation was cancelled"),
             Self::CancellationAlreadyUsed => {
                 f.write_str("the cancellation control already belongs to a preparation")
+            }
+            Self::AsyncStartupRequired(id) => {
+                write!(
+                    f,
+                    "component {id} requires asynchronous assembly preparation"
+                )
             }
             Self::StaleRegistry => StaleRegistry.fmt(f),
             Self::Stale { expected, current } => {

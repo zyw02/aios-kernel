@@ -4037,6 +4037,260 @@ fn cancelled_ready_preview_reports_cleanup_and_keeps_the_published_services() {
 }
 
 #[test]
+fn async_native_startup_uses_private_dependencies_and_typed_configuration() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed = starts.clone();
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            ctx.publish::<Store>(Box::new("private".into()))
+        })
+        .unwrap();
+    let kernel = builder.build();
+    let ready = Arc::new(AtomicBool::new(false));
+    let available = ready.clone();
+    let mut batch = ComponentBatch::new();
+    batch
+        .register_configured_async(
+            Manifest::new("reader")
+                .requires::<Store>(1)
+                .provides::<View>(1),
+            move |ctx, extra: &usize| {
+                let available = available.clone();
+                Box::pin(async move {
+                    let length = ctx
+                        .with_dependency_async::<Store, _>(move |store, _| {
+                            Box::pin(async move {
+                                poll_fn(|_| {
+                                    if available.load(Ordering::Relaxed) {
+                                        Poll::Ready(())
+                                    } else {
+                                        Poll::Pending
+                                    }
+                                })
+                                .await;
+                                store.len()
+                            })
+                        })
+                        .await?;
+                    ctx.publish::<View>(Box::new(length + *extra))
+                })
+            },
+        )
+        .unwrap();
+    kernel.register_components(batch).unwrap();
+    kernel.open_scope("device", ScopeLimits::default()).unwrap();
+    let selection = [
+        ComponentSelection::new("store"),
+        ComponentSelection::configured("reader", 2usize),
+    ];
+    assert!(matches!(
+        kernel.prepare_configured("device", &selection),
+        Err(PrepareError::AsyncStartupRequired("reader"))
+    ));
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    let preview = kernel
+        .preview_configured_at(&kernel.registry("device").unwrap(), &selection)
+        .unwrap();
+    fn require_send<T: Send>(value: T) -> T {
+        value
+    }
+    let mut preparing = Box::pin(require_send(kernel.prepare_preview_async(preview, None)));
+    assert!(
+        preparing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert!(kernel.service::<Store>("device").is_none());
+    assert!(matches!(
+        kernel.unregister_components(&["reader"]),
+        Err(UnregisterError::InUse {
+            component: "reader",
+            ..
+        })
+    ));
+    ready.store(true, Ordering::Relaxed);
+    let Poll::Ready(Ok(prepared)) = preparing
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected all selected factories to be ready");
+    };
+    assert!(kernel.service::<View>("device").is_none());
+    assert_eq!(kernel.commit(prepared), Ok(1));
+    let reader = kernel.service::<View>("device").unwrap();
+    assert_eq!(reader.call(|value, _| *value), Ok(9));
+
+    let retained = kernel.prepare_configured("device", &selection).unwrap();
+    assert_eq!(kernel.commit(retained), Ok(2));
+    assert_eq!(reader.call(|value, _| *value), Ok(9));
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn suspended_async_startup_disposes_its_future_before_private_cleanup() {
+    struct ReadUntilDrop<'a> {
+        borrowed: &'a str,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        panic_on_drop: bool,
+    }
+    impl Drop for ReadUntilDrop<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.borrowed, "private dependency");
+            self.log.lock().unwrap().push("future dropped");
+            assert!(!self.panic_on_drop, "readiness future destructor failed");
+        }
+    }
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for (reason, panic_on_drop) in [
+        ("cancel", true),
+        ("drop", false),
+        ("drop", true),
+        ("stale", false),
+    ] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lookup = Arc::new(Mutex::new(Weak::<Kernel>::new()));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut builder = KernelBuilder::new();
+        let store_log = log.clone();
+        builder
+            .register(Manifest::new("store").provides::<Store>(1), move |ctx| {
+                let store_log = store_log.clone();
+                ctx.defer(move |_| {
+                    store_log.lock().unwrap().push("dependency cleanup");
+                    Ok(())
+                });
+                ctx.publish::<Store>(Box::new("private dependency".into()))
+            })
+            .unwrap();
+        let worker_log = log.clone();
+        let worker_lookup = lookup.clone();
+        let worker_polls = polls.clone();
+        builder
+            .register_async(
+                Manifest::new("worker")
+                    .requires::<Store>(1)
+                    .reserves_exclusively("readiness"),
+                move |ctx| {
+                    let worker_log = worker_log.clone();
+                    let worker_lookup = worker_lookup.clone();
+                    let worker_polls = worker_polls.clone();
+                    Box::pin(async move {
+                        let cleanup_log = worker_log.clone();
+                        ctx.defer(move |ctx| {
+                            let kernel = worker_lookup.lock().unwrap().upgrade().unwrap();
+                            let usage = kernel.scope_usage("device").unwrap();
+                            assert_eq!((usage.managed_tasks, usage.component_instances), (0, 2));
+                            ctx.with_dependency::<Store, _>(|store, _| {
+                                assert_eq!(store, "private dependency")
+                            })?;
+                            cleanup_log.lock().unwrap().push("worker cleanup");
+                            if reason == "cancel" {
+                                return Err("late cleanup failure".into());
+                            }
+                            Ok(())
+                        });
+                        ctx.spawn_on_activation("pending activation", |_| {
+                            panic!("private activation must never run");
+                        })?;
+                        ctx.with_dependency_async::<Store, _>(move |store, _| {
+                            Box::pin(async move {
+                                let _guard = ReadUntilDrop {
+                                    borrowed: store,
+                                    log: worker_log,
+                                    panic_on_drop,
+                                };
+                                poll_fn(|_| {
+                                    worker_polls.fetch_add(1, Ordering::Relaxed);
+                                    Poll::Pending
+                                })
+                                .await
+                            })
+                        })
+                        .await?
+                    })
+                },
+            )
+            .unwrap();
+        let kernel = Arc::new(builder.build());
+        *lookup.lock().unwrap() = Arc::downgrade(&kernel);
+        let selected = [
+            ComponentSelection::new("store"),
+            ComponentSelection::new("worker"),
+        ];
+        let control = PreparationCancellation::new();
+        let signal = (reason == "cancel").then_some(&control);
+        let mut preparing = Box::pin(kernel.prepare_configured_async("device", &selected, signal));
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut context = Context::from_waker(&waker);
+        assert!(preparing.as_mut().poll(&mut context).is_pending());
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        assert_eq!(kernel.scope_usage("device").unwrap().managed_tasks, 1);
+        assert!(log.lock().unwrap().is_empty());
+
+        let mut competing = Box::pin(kernel.prepare_configured_async("other", &selected, None));
+        assert!(matches!(
+            competing.as_mut().poll(&mut context),
+            Poll::Ready(Err(PrepareError::ExclusiveResourceBusy {
+                resource: "readiness",
+                ..
+            }))
+        ));
+        match reason {
+            "cancel" => {
+                assert!(control.cancel());
+                assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+                assert!(matches!(
+                    preparing.as_mut().poll(&mut context),
+                    Poll::Ready(Err(PrepareError::Interrupted { cause, cleanup }))
+                        if *cause == PrepareError::Cancelled && cleanup.iter().map(|failure| failure.reason.as_str())
+                            .eq(["component panicked: readiness future destructor failed", "late cleanup failure"])
+                ));
+            }
+            "stale" => {
+                assert_eq!(kernel.commit(kernel.prepare("device", &[]).unwrap()), Ok(1));
+                assert!(matches!(
+                    preparing.as_mut().poll(&mut context),
+                    Poll::Ready(Err(PrepareError::Stale {
+                        expected: 0,
+                        current: 1
+                    }))
+                ));
+            }
+            _ => {}
+        }
+        drop(preparing);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["future dropped", "worker cleanup", "dependency cleanup"]
+        );
+        assert_eq!(
+            kernel
+                .scope_usage("device")
+                .map(|usage| usage.component_instances)
+                .unwrap_or(0),
+            0
+        );
+        if panic_on_drop {
+            assert!(kernel.exclusive_resource_failure("readiness").is_some());
+        } else {
+            assert!(kernel.exclusive_resource_failure("readiness").is_none());
+        }
+    }
+}
+
+#[test]
 fn cancellation_and_publication_have_a_single_winner() {
     let kernel = KernelBuilder::new().build();
     for _ in 0..32 {

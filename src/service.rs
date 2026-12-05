@@ -210,6 +210,29 @@ impl StartContext<'_> {
         self.context().with_dependency_named::<S, R>(name, run)
     }
 
+    /// Await a dependency in the private startup view.
+    pub fn with_dependency_async<'startup, S: Service, R: 'startup>(
+        &'startup self,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>
+        + Send
+        + 'startup,
+    ) -> impl Future<Output = Result<R, CallError>> + Send + 'startup {
+        let context = self.context();
+        async move { context.with_dependency_async::<S, R>(run).await }
+    }
+
+    /// Await a named dependency in the private startup view.
+    pub fn with_dependency_named_async<'startup, S: Service, R: 'startup>(
+        &'startup self,
+        name: &'static str,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>
+        + Send
+        + 'startup,
+    ) -> impl Future<Output = Result<R, CallError>> + Send + 'startup {
+        let context = self.context();
+        async move { context.with_dependency_named_async::<S, R>(name, run).await }
+    }
+
     /// Inspect and invoke the group's members during startup.
     pub fn dependency_group<S: Service>(
         &self,

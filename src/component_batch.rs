@@ -4,26 +4,58 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use crate::configuration::{Configuration, ConfigurationType};
-use crate::{AssemblyError, Catalog, Manifest, StartContext, StartResult};
+use crate::{AssemblyError, Catalog, Manifest, ServiceFuture, StartContext, StartResult};
 
 type Start =
     dyn for<'a> Fn(&mut StartContext<'a>, Option<&Configuration>) -> StartResult + Send + Sync;
+type AsyncStart = dyn for<'call, 'context> Fn(
+        &'call mut StartContext<'context>,
+        Option<&'call Configuration>,
+    ) -> ServiceFuture<'call, StartResult>
+    + Send
+    + Sync;
 
-pub(crate) type FactoryRegistration = Weak<Start>;
+#[derive(Clone)]
+pub(crate) enum FactoryStart {
+    Sync(Arc<Start>),
+    Async(Arc<AsyncStart>),
+}
+
+pub(crate) enum FactoryRegistration {
+    Sync(Weak<Start>),
+    Async(Weak<AsyncStart>),
+}
+
+impl FactoryRegistration {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sync(left), Self::Sync(right)) => left.ptr_eq(right),
+            (Self::Async(left), Self::Async(right)) => left.ptr_eq(right),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Factory {
     pub(crate) configuration: Option<ConfigurationType>,
-    pub(crate) start: Arc<Start>,
+    pub(crate) start: FactoryStart,
 }
 
 impl Factory {
     pub(crate) fn same_registration(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.start, &other.start)
+        match (&self.start, &other.start) {
+            (FactoryStart::Sync(left), FactoryStart::Sync(right)) => Arc::ptr_eq(left, right),
+            (FactoryStart::Async(left), FactoryStart::Async(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 
     pub(crate) fn registration(&self) -> FactoryRegistration {
-        Arc::downgrade(&self.start)
+        match &self.start {
+            FactoryStart::Sync(start) => FactoryRegistration::Sync(Arc::downgrade(start)),
+            FactoryStart::Async(start) => FactoryRegistration::Async(Arc::downgrade(start)),
+        }
     }
 }
 
@@ -48,7 +80,7 @@ impl ComponentBatch {
             manifest,
             Factory {
                 configuration: None,
-                start: Arc::new(move |ctx, _| start(ctx)),
+                start: FactoryStart::Sync(Arc::new(move |ctx, _| start(ctx))),
             },
         )
     }
@@ -62,12 +94,58 @@ impl ComponentBatch {
             manifest,
             Factory {
                 configuration: Some(ConfigurationType::of::<C>()),
-                start: Arc::new(move |ctx, configuration| {
+                start: FactoryStart::Sync(Arc::new(move |ctx, configuration| {
                     let value = configuration
                         .and_then(Configuration::get::<C>)
                         .expect("validated configuration");
                     start(ctx, value)
-                }),
+                })),
+            },
+        )
+    }
+
+    /// Register a native component whose private startup can wait on I/O.
+    pub fn register_async(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'call, 'context> Fn(
+            &'call mut StartContext<'context>,
+        ) -> ServiceFuture<'call, StartResult>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), AssemblyError> {
+        self.register_factory(
+            manifest,
+            Factory {
+                configuration: None,
+                start: FactoryStart::Async(Arc::new(move |ctx, _| start(ctx))),
+            },
+        )
+    }
+
+    /// Register a component with asynchronous startup and typed configuration.
+    pub fn register_configured_async<C: Send + Sync + 'static>(
+        &mut self,
+        manifest: Manifest,
+        start: impl for<'call, 'context> Fn(
+            &'call mut StartContext<'context>,
+            &'call C,
+        ) -> ServiceFuture<'call, StartResult>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), AssemblyError> {
+        self.register_factory(
+            manifest,
+            Factory {
+                configuration: Some(ConfigurationType::of::<C>()),
+                start: FactoryStart::Async(Arc::new(move |ctx, configuration| {
+                    let value = configuration
+                        .and_then(Configuration::get::<C>)
+                        .expect("validated configuration");
+                    start(ctx, value)
+                })),
             },
         )
     }
