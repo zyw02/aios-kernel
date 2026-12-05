@@ -6,11 +6,14 @@ mod event;
 mod runtime;
 mod service;
 
-pub use assembly::{AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceId};
+pub use assembly::{
+    AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceId, Suspension,
+    SuspensionReason,
+};
 pub use event::{CommitEvent, EventBatch, EventCursor, EventError};
 pub use runtime::{
     CleanupFailure, CommitError, Kernel, KernelBuilder, PrepareError, Prepared, ReapReport,
-    RetiredAssembly, ScopeStatus,
+    ReconcileError, ReconcileReport, RetiredAssembly, ScopeStatus,
 };
 pub use service::{
     CallContext, CallError, ComponentError, ServiceHandle, StartContext, StartResult,

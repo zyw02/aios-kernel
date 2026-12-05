@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::service::{Bindings, Started};
 use crate::{
     AssemblyError, CallContext, CallError, Catalog, CommitEvent, EventBatch, EventCursor,
-    EventError, Manifest, Plan, Service, ServiceHandle, StartContext, StartResult,
+    EventError, Manifest, Plan, Service, ServiceHandle, StartContext, StartResult, Suspension,
 };
 
 type Start = Box<dyn for<'a> Fn(&mut StartContext<'a>) -> StartResult + Send + Sync>;
@@ -98,6 +98,44 @@ impl Kernel {
     pub fn prepare(&self, scope: &str, selected: &[&str]) -> Result<Prepared, PrepareError> {
         let plan = self.plan(selected).map_err(PrepareError::Plan)?;
         let base_revision = self.state.lock().expect("kernel state").revision(scope);
+        self.prepare_plan(scope, plan, base_revision)
+    }
+
+    /// Apply the transitive subset of a valid configuration that can currently run.
+    /// The caller supplies availability changes for the configured components.
+    pub fn reconcile(
+        &self,
+        scope: &str,
+        configured: &[&str],
+        available: &[&str],
+    ) -> Result<ReconcileReport, ReconcileError> {
+        let configured = self
+            .plan(configured)
+            .map_err(|error| ReconcileError::Prepare(PrepareError::Plan(error)))?;
+        let (target, suspended) = configured.resolve_available(available);
+        let current = self.status(scope);
+        if current.components == target.startup_order() {
+            return Ok(ReconcileReport {
+                revision: current.revision,
+                suspended,
+            });
+        }
+        let prepared = self
+            .prepare_plan(scope, target, current.revision)
+            .map_err(ReconcileError::Prepare)?;
+        let revision = self.commit(prepared).map_err(ReconcileError::Commit)?;
+        Ok(ReconcileReport {
+            revision,
+            suspended,
+        })
+    }
+
+    fn prepare_plan(
+        &self,
+        scope: &str,
+        plan: Plan,
+        base_revision: u64,
+    ) -> Result<Prepared, PrepareError> {
         let revision = base_revision
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
@@ -518,3 +556,33 @@ impl fmt::Display for CommitError {
 }
 
 impl Error for CommitError {}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ReconcileReport {
+    pub revision: u64,
+    pub suspended: Vec<Suspension>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ReconcileError {
+    Prepare(PrepareError),
+    Commit(CommitError),
+}
+
+impl fmt::Display for ReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepare(error) => error.fmt(f),
+            Self::Commit(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for ReconcileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Prepare(error) => Some(error),
+            Self::Commit(error) => Some(error),
+        }
+    }
+}

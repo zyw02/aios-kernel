@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use aios_kernel::{
-    CallError, CommitError, KernelBuilder, Manifest, PrepareError, Service, ServiceId,
+    CallError, CommitError, KernelBuilder, Manifest, PrepareError, Service, ServiceId, Suspension,
+    SuspensionReason,
 };
 
 struct Store;
@@ -236,4 +237,67 @@ fn cleanup_failure_does_not_skip_remaining_callbacks() {
     assert_eq!(report.pending, 0);
     assert_eq!(report.cleaned[0].failures[0].reason, "cleanup failed");
     assert_eq!(*log.lock().unwrap(), ["first"]);
+}
+
+#[test]
+fn availability_changes_suspend_and_restore_transitive_dependents() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "data");
+    builder
+        .register(
+            Manifest::new("view")
+                .requires::<Store>(1)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(17)),
+        )
+        .unwrap();
+    builder
+        .register(Manifest::new("consumer").requires::<View>(0), |_| Ok(()))
+        .unwrap();
+    builder
+        .register(Manifest::new("independent"), |_| Ok(()))
+        .unwrap();
+    let kernel = builder.build();
+    let configured = ["consumer", "independent", "view", "store"];
+
+    kernel.reconcile("scope", &configured, &configured).unwrap();
+    let stale_view = kernel.service::<View>("scope").unwrap();
+    let report = kernel
+        .reconcile("scope", &configured, &["consumer", "independent", "view"])
+        .unwrap();
+    assert_eq!(report.revision, 2);
+    assert_eq!(
+        report.suspended,
+        [
+            Suspension {
+                component: "store",
+                reason: SuspensionReason::Unavailable
+            },
+            Suspension {
+                component: "view",
+                reason: SuspensionReason::WaitingFor("store")
+            },
+            Suspension {
+                component: "consumer",
+                reason: SuspensionReason::WaitingFor("view")
+            },
+        ]
+    );
+    assert_eq!(kernel.status("scope").components, ["independent"]);
+    assert_eq!(stale_view.call(|value, _| *value), Err(CallError::Retired));
+
+    let unchanged = kernel
+        .reconcile("scope", &configured, &["consumer", "independent", "view"])
+        .unwrap();
+    assert_eq!(unchanged.revision, 2);
+    let restored = kernel.reconcile("scope", &configured, &configured).unwrap();
+    assert_eq!(restored.revision, 3);
+    assert!(restored.suspended.is_empty());
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(17)
+    );
 }

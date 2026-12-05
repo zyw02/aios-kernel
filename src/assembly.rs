@@ -182,19 +182,59 @@ impl Catalog {
         }
 
         let ordered = order(&dependencies)?;
-        Ok(Plan { ordered })
+        Ok(Plan {
+            ordered,
+            dependencies,
+        })
     }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Plan {
     ordered: Vec<&'static str>,
+    dependencies: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
 impl Plan {
     pub fn startup_order(&self) -> &[&'static str] {
         &self.ordered
     }
+
+    pub(crate) fn resolve_available(mut self, available: &[&str]) -> (Self, Vec<Suspension>) {
+        let available: BTreeSet<_> = available.iter().copied().collect();
+        let mut eligible = BTreeSet::new();
+        let mut suspended = Vec::new();
+        self.ordered.retain(|&component| {
+            let reason = if !available.contains(component) {
+                SuspensionReason::Unavailable
+            } else if let Some(&dependency) = self.dependencies[component]
+                .iter()
+                .find(|&provider| !eligible.contains(provider))
+            {
+                SuspensionReason::WaitingFor(dependency)
+            } else {
+                eligible.insert(component);
+                return true;
+            };
+            suspended.push(Suspension { component, reason });
+            false
+        });
+        self.dependencies
+            .retain(|component, _| eligible.contains(component));
+        (self, suspended)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Suspension {
+    pub component: &'static str,
+    pub reason: SuspensionReason,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SuspensionReason {
+    Unavailable,
+    WaitingFor(&'static str),
 }
 
 fn order(
