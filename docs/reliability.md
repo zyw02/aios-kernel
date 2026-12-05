@@ -54,10 +54,11 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K39 | 一套产品的清理回调长时间未返回，拖延另一套产品释放旧组件或关停 | 按作用域回收时，只处理指定作用域实例的在途工作、组件与事件历史。同步清理回调在状态锁外执行 | `scope_retirement_excludes_other_ready_or_running_cleanups`、`closing_scope_retains_its_slot_without_blocking_another_scope_cleanup` |
 | K40 | 后台任务绕过依赖权限、调用限额，或借用同名替代实例的权限 | 从原任务实例申请当前组合上的调用准入。共用顶层调用额度，仅在本次借用操作中暴露声明依赖。退出后拒绝新操作 | `managed_task_service_operations_follow_owner_identity_and_call_admission` 和 `TaskContext::with_services` 的编译失败用例 |
 | K41 | 低资源产品误用其他产品的容量配置，或首次装配放弃时失去专用额度 | 作用域实例保存自己的固定额度，并与全局准入同时检查。显式作用域只有完成关停和回收才释放名额。同名重开采用新配置和新事件身份 | TLA+ `ScopePolicyFollowsIncarnation`，以及独立额度、首次候选放弃和空作用域事件身份的 Rust 测试 |
+| K42 | 已失去发布资格的候选继续启动组件，或回滚失败在中止时丢失 | 每次启动及准备结束时检查候选的基准修订。失效后停止新增启动，先释放受管任务，再回收组件，报告清理失败并保留失败的独占资源 | TLA+ `StartupUsesCurrent`，以及 `newer_commit_stops_following_startups_and_reports_interrupted_cleanup` |
 
 ## 形式化检查及范围
 
-`verification/Assembly.tla` 描述一个作用域的常规装配协议。`Assembly.cfg` 设置两个并发候选、两个调用方和三个提交修订，通知与待回收修订的容量均为一。TLC 遍历该边界内的状态，检查旧候选、旧句柄、回收与事件顺序。
+`verification/Assembly.tla` 描述一个作用域的常规装配协议。`Assembly.cfg` 设置两个并发候选、每个候选两个启动阶段、两个调用方和三个提交修订，通知与待回收修订的容量均为一。TLC 检查启动和发布使用当前基准，以及旧句柄、回收与事件顺序。已进入启动回调后的清理由 Rust 集成测试验证。
 
 `verification/Availability.tla` 检查故障撤回和按记录重新装配。模型含一个提供者、一个依赖者、一个独立组件和两个并发候选，最多四个可见修订和两次可用性变化。故障报告、恢复、候选准备或失败、提交及在途调用可以交错。TLC 检查独立服务保持可见、新依赖调用只使用可用组件，以及目标提供者发生可用性变化后旧候选无法发布。
 

@@ -1249,7 +1249,7 @@ impl Kernel {
             if preparation.resources.contains(id) {
                 continue;
             }
-            preparation.check_current()?;
+            preparation.continue_starting(&mut tasks)?;
             let manifest = Arc::new(catalog.manifest(id).expect("registered component").clone());
             let mut component = Started::new(manifest.clone());
             let events = ComponentEvents {
@@ -1302,7 +1302,7 @@ impl Kernel {
             }
         }
 
-        preparation.check_current()?;
+        preparation.continue_starting(&mut tasks)?;
         if let Err((id, error)) = tasks.park(&preparation.resources, &plan) {
             drop(tasks);
             return Err(PrepareError::Component {
@@ -1311,7 +1311,7 @@ impl Kernel {
                 cleanup: preparation.resources.finish(),
             });
         }
-        preparation.check_current()?;
+        preparation.continue_starting(&mut tasks)?;
         let Preparation {
             base_revision,
             availability,
@@ -1840,6 +1840,23 @@ struct Preparation {
 }
 
 impl Preparation {
+    fn continue_starting(&mut self, tasks: &mut PendingTasks) -> Result<(), PrepareError> {
+        let Err(cause) = self.check_current() else {
+            return Ok(());
+        };
+        // Stop private workers before releasing dependencies and reservations.
+        drop(std::mem::take(tasks));
+        let cleanup = self.resources.finish();
+        if cleanup.is_empty() {
+            Err(cause)
+        } else {
+            Err(PrepareError::Interrupted {
+                cause: Box::new(cause),
+                cleanup,
+            })
+        }
+    }
+
     fn check_current(&self) -> Result<(), PrepareError> {
         let permit = &self.permit;
         let state = permit.state.upgrade().expect("owning kernel");
@@ -1848,6 +1865,13 @@ impl Preparation {
         scope.check_open(&permit.scope)?;
         if let Some(id) = scope.availability.changed_component(&self.availability) {
             return Err(PrepareError::AvailabilityChanged(id));
+        }
+        let current = scope.revision();
+        if current != self.base_revision {
+            return Err(PrepareError::Stale {
+                expected: self.base_revision,
+                current,
+            });
         }
         Ok(())
     }
@@ -2216,6 +2240,10 @@ impl Error for OpenScopeError {}
 pub enum PrepareError {
     Plan(AssemblyError),
     StaleRegistry,
+    Stale {
+        expected: u64,
+        current: u64,
+    },
     RegistrationChanged(&'static str),
     ConfigurationRequired(&'static str),
     UnexpectedConfiguration(&'static str),
@@ -2245,6 +2273,11 @@ pub enum PrepareError {
         reason: String,
         cleanup: Vec<CleanupFailure>,
     },
+    /// Preparation lost its basis while running and at least one cleanup failed.
+    Interrupted {
+        cause: Box<PrepareError>,
+        cleanup: Vec<CleanupFailure>,
+    },
     RevisionExhausted,
     PreparationExhausted,
 }
@@ -2254,6 +2287,12 @@ impl fmt::Display for PrepareError {
         match self {
             Self::Plan(error) => error.fmt(f),
             Self::StaleRegistry => StaleRegistry.fmt(f),
+            Self::Stale { expected, current } => {
+                write!(
+                    f,
+                    "assembly preparation used revision {expected}; current revision is {current}"
+                )
+            }
             Self::RegistrationChanged(id) => {
                 write!(f, "component {id} changed registration during planning")
             }
@@ -2313,6 +2352,9 @@ impl fmt::Display for PrepareError {
                     cleanup.len()
                 )
             }
+            Self::Interrupted { cause, cleanup } => {
+                write!(f, "{cause} ({} cleanup failures)", cleanup.len())
+            }
             Self::RevisionExhausted => f.write_str("the scope has no remaining revision numbers"),
             Self::PreparationExhausted => {
                 f.write_str("the scope has no remaining preparation numbers")
@@ -2325,6 +2367,7 @@ impl Error for PrepareError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Plan(error) => Some(error),
+            Self::Interrupted { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }

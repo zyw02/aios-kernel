@@ -6,11 +6,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
-    AssemblyError, AvailabilityError, CallContext, CallError, CommitError, ComponentBatch,
-    ComponentChange, ComponentSelection, ComponentState, EventBatch, KernelBuilder, Manifest,
-    OpenScopeError, PrepareError, ReconcileError, RestartReason, ScopeChange, ScopeClosure,
-    ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference, StaleRegistry,
-    Suspension, SuspensionReason, UnregisterError,
+    AssemblyError, AvailabilityError, CallContext, CallError, CleanupFailure, CommitError,
+    ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch, KernelBuilder,
+    Manifest, OpenScopeError, PrepareError, ReconcileError, RestartReason, ScopeChange,
+    ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey, ServiceReference,
+    StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -3122,6 +3122,99 @@ fn capacity_counts_startup_until_candidate_cleanup_finishes() {
     let unused = kernel.prepare("other", &[]).unwrap();
     drop(unused);
     assert_eq!(kernel.commit(kernel.prepare("main", &[]).unwrap()), Ok(1));
+}
+
+#[test]
+fn newer_commit_stops_following_startups_and_reports_interrupted_cleanup() {
+    const RESOURCE: &str = "device.stage";
+    let timeout = Duration::from_secs(5);
+    let (entered, ready) = mpsc::channel();
+    let (continue_start, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let continued = Arc::new(AtomicBool::new(false));
+    let activated = Arc::new(AtomicBool::new(false));
+    let mut builder = KernelBuilder::new();
+    builder.task_limit(NonZeroUsize::MIN);
+    register_store(&mut builder, "winner", "available");
+    let task_ran = activated.clone();
+    builder
+        .register(
+            Manifest::new("slow")
+                .provides::<Store>(1)
+                .reserves_exclusively(RESOURCE),
+            move |ctx| {
+                ctx.defer(|_| Err("device reset failed".into()));
+                let task_ran = task_ran.clone();
+                ctx.spawn_on_activation("private work", move |_| {
+                    task_ran.store(true, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                entered.send(())?;
+                resume.lock().unwrap().recv_timeout(timeout)?;
+                ctx.publish::<Store>(Box::new("private".into()))
+            },
+        )
+        .unwrap();
+    let dependent_started = continued.clone();
+    builder
+        .register(Manifest::new("dependent").requires::<Store>(1), move |_| {
+            dependent_started.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    builder
+        .register(Manifest::new("new-setting"), |_| Ok(()))
+        .unwrap();
+    let kernel = builder.build();
+    assert_eq!(
+        kernel.commit(kernel.prepare("main", &["winner"]).unwrap()),
+        Ok(1)
+    );
+
+    std::thread::scope(|threads| {
+        let worker = threads.spawn(|| kernel.prepare("main", &["slow", "dependent"]));
+        ready.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            kernel.commit(kernel.prepare("main", &["winner", "new-setting"]).unwrap()),
+            Ok(2)
+        );
+        continue_start.send(()).unwrap();
+        let Err(PrepareError::Interrupted { cause, cleanup }) = worker.join().unwrap() else {
+            panic!("expected stale preparation with a cleanup failure");
+        };
+        assert_eq!(
+            *cause,
+            PrepareError::Stale {
+                expected: 1,
+                current: 2
+            }
+        );
+        assert_eq!(
+            cleanup,
+            [CleanupFailure {
+                component: "slow",
+                reason: "device reset failed".into()
+            }]
+        );
+    });
+    assert!(!continued.load(Ordering::Relaxed));
+    assert!(!activated.load(Ordering::Relaxed));
+    assert!(kernel.exclusive_resource_failure(RESOURCE).is_some());
+    let current = kernel.service::<Store>("main").unwrap();
+    assert_eq!(current.call(|store, _| store.clone()).unwrap(), "available");
+    current
+        .call(|_, context| context.spawn_task("reused task slot", |_| Ok(())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kernel.status("main").revision, 2);
+    kernel.close_scope("main");
+    assert_eq!(
+        kernel
+            .collect_scope_retired("main", timeout)
+            .unwrap()
+            .pending,
+        0
+    );
 }
 
 #[test]
