@@ -247,6 +247,129 @@ fn component_cannot_fetch_an_undeclared_dependency() {
 }
 
 #[test]
+fn named_services_share_an_interface_and_switch_independent_bindings() {
+    let mut builder = KernelBuilder::new();
+    for (id, text) in [("active-old", "old"), ("active-new", "replacement")] {
+        builder
+            .register(
+                Manifest::new(id).provides_named::<Store>("active", 1),
+                move |ctx| ctx.publish_named::<Store>("active", Box::new(text.into())),
+            )
+            .unwrap();
+    }
+    builder
+        .register(
+            Manifest::new("archive")
+                .provides::<Store>(1)
+                .provides_named::<Store>("archive", 1)
+                .provides_named::<Store>("private", 1),
+            |ctx| {
+                ctx.publish::<Store>(Box::new("default".into()))?;
+                ctx.publish_named::<Store>("private", Box::new("private".into()))?;
+                ctx.publish_named::<Store>("archive", Box::new("saved".into()))
+            },
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires_named::<Store>("active", 1)
+                .requires_named::<Store>("archive", 1)
+                .provides::<View>(0),
+            |ctx| {
+                let current =
+                    ctx.with_dependency_named::<Store, _>("active", |value, _| value.len())?;
+                let saved =
+                    ctx.with_dependency_named::<Store, _>("archive", |value, _| value.len())?;
+                ctx.publish::<View>(Box::new(current + saved))
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let publish = |active| {
+        let selection = [active, "archive", "view"];
+        kernel
+            .commit(kernel.prepare("scope", &selection).unwrap())
+            .unwrap()
+    };
+    assert_eq!(publish("active-old"), 1);
+    let snapshot = kernel.registry("scope").unwrap();
+    let old = kernel
+        .service_named_at::<Store>(&snapshot, "active")
+        .unwrap()
+        .unwrap();
+    let archive = kernel.service_named::<Store>("scope", "archive").unwrap();
+    let default = kernel.service::<Store>("scope").unwrap();
+    let view = kernel.service::<View>("scope").unwrap();
+    assert!(kernel.service_named::<Store>("scope", "absent").is_none());
+    assert_eq!(
+        snapshot
+            .services
+            .iter()
+            .find(|entry| entry.binding.name == Some("active"))
+            .unwrap()
+            .binding
+            .provider,
+        "active-old"
+    );
+    assert_eq!(old.call(|value, _| value.clone()), Ok("old".into()));
+    assert_eq!(archive.call(|value, _| value.clone()), Ok("saved".into()));
+    assert_eq!(default.call(|value, _| value.clone()), Ok("default".into()));
+    let total = view
+        .call(|value, ctx| {
+            assert!(matches!(
+                ctx.with_dependency_named::<Store, _>("private", |_, _| ()),
+                Err(CallError::NamedService { name: "private", error })
+                    if matches!(*error, CallError::UndeclaredDependency { component: "view", service: Store::ID })
+            ));
+            assert_eq!(
+                ctx.with_dependency::<Store, _>(|_, _| ()),
+                Err(CallError::UndeclaredDependency { component: "view", service: Store::ID })
+            );
+            *value
+        })
+        .unwrap();
+    assert_eq!(total, 8);
+
+    assert_eq!(publish("active-new"), 2);
+    assert!(matches!(
+        kernel.service_named_at::<Store>(&snapshot, "active"),
+        Err(StaleRegistry)
+    ));
+    assert_eq!(old.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(view.call(|_, _| ()), Err(CallError::Retired));
+    assert_eq!(archive.call(|value, _| value.clone()), Ok("saved".into()));
+    assert_eq!(default.call(|value, _| value.clone()), Ok("default".into()));
+    assert_eq!(
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|value, _| *value),
+        Ok(16)
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+}
+
+#[test]
+fn a_factory_must_publish_the_exact_named_address_it_declared() {
+    let mut builder = KernelBuilder::new();
+    builder
+        .register(
+            Manifest::new("archive").provides_named::<Store>("archive", 0),
+            |ctx| ctx.publish::<Store>(Box::new("unnamed".into())),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    assert!(matches!(
+        kernel.prepare("scope", &["archive"]),
+        Err(PrepareError::Component { id: "archive", reason, .. })
+            if reason.contains("did not declare export")
+    ));
+    assert!(kernel.service::<Store>("scope").is_none());
+    assert!(kernel.service_named::<Store>("scope", "archive").is_none());
+}
+
+#[test]
 fn cleanup_failure_does_not_skip_remaining_callbacks() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut builder = KernelBuilder::new();

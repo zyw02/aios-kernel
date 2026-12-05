@@ -15,7 +15,7 @@ mod task;
 
 pub use assembly::{
     AssemblyError, Catalog, Export, Import, Manifest, Plan, Service, ServiceBinding,
-    ServiceConsumer, ServiceId, Suspension, SuspensionReason,
+    ServiceConsumer, ServiceId, ServiceKey, Suspension, SuspensionReason,
 };
 pub use availability::{AvailabilityError, AvailabilityObservation};
 pub use configuration::ComponentSelection;

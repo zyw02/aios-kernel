@@ -18,6 +18,40 @@ impl fmt::Display for ServiceId {
     }
 }
 
+/// The address of one service within an assembly. The optional name separates
+/// implementations of the same versioned interface.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ServiceKey {
+    pub service: ServiceId,
+    pub name: Option<&'static str>,
+}
+
+impl ServiceKey {
+    pub const fn unnamed(service: ServiceId) -> Self {
+        Self {
+            service,
+            name: None,
+        }
+    }
+
+    pub const fn named(service: ServiceId, name: &'static str) -> Self {
+        Self {
+            service,
+            name: Some(name),
+        }
+    }
+}
+
+impl fmt::Display for ServiceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.service.fmt(f)?;
+        if let Some(name) = self.name {
+            write!(f, "[{name}]")?;
+        }
+        Ok(())
+    }
+}
+
 /// A native interface. The marker and API are shared by its providers and consumers.
 pub trait Service: 'static {
     const ID: ServiceId;
@@ -26,15 +60,18 @@ pub trait Service: 'static {
 
 #[derive(Clone, Copy, Debug)]
 struct Contract {
-    id: ServiceId,
+    key: ServiceKey,
     marker: TypeId,
     minor: u16,
 }
 
 impl Contract {
-    fn of<S: Service>(minor: u16) -> Self {
+    fn of<S: Service>(name: Option<&'static str>, minor: u16) -> Self {
         Self {
-            id: S::ID,
+            key: ServiceKey {
+                service: S::ID,
+                name,
+            },
             marker: TypeId::of::<S>(),
             minor,
         }
@@ -47,19 +84,27 @@ pub struct Export(Contract);
 
 impl Export {
     pub fn of<S: Service>(minor: u16) -> Self {
-        Self(Contract::of::<S>(minor))
+        Self(Contract::of::<S>(None, minor))
+    }
+
+    pub fn named<S: Service>(name: &'static str, minor: u16) -> Self {
+        Self(Contract::of::<S>(Some(name), minor))
     }
 
     pub fn id(self) -> ServiceId {
-        self.0.id
+        self.0.key.service
+    }
+
+    pub fn key(self) -> ServiceKey {
+        self.0.key
     }
 
     pub fn minor(self) -> u16 {
         self.0.minor
     }
 
-    pub(crate) fn matches<S: Service>(self) -> bool {
-        self.0.id == S::ID && self.0.marker == TypeId::of::<S>()
+    pub(crate) fn matches<S: Service>(self, key: ServiceKey) -> bool {
+        self.0.key == key && self.0.marker == TypeId::of::<S>()
     }
 }
 
@@ -69,19 +114,27 @@ pub struct Import(Contract);
 
 impl Import {
     pub fn of<S: Service>(minimum_minor: u16) -> Self {
-        Self(Contract::of::<S>(minimum_minor))
+        Self(Contract::of::<S>(None, minimum_minor))
+    }
+
+    pub fn named<S: Service>(name: &'static str, minimum_minor: u16) -> Self {
+        Self(Contract::of::<S>(Some(name), minimum_minor))
     }
 
     pub fn id(self) -> ServiceId {
-        self.0.id
+        self.0.key.service
+    }
+
+    pub fn key(self) -> ServiceKey {
+        self.0.key
     }
 
     pub fn minimum_minor(self) -> u16 {
         self.0.minor
     }
 
-    pub(crate) fn matches<S: Service>(self) -> bool {
-        self.0.id == S::ID && self.0.marker == TypeId::of::<S>()
+    pub(crate) fn matches<S: Service>(self, key: ServiceKey) -> bool {
+        self.0.key == key && self.0.marker == TypeId::of::<S>()
     }
 }
 
@@ -115,8 +168,18 @@ impl Manifest {
         self
     }
 
+    pub fn provides_named<S: Service>(mut self, name: &'static str, minor: u16) -> Self {
+        self.exports.push(Export::named::<S>(name, minor));
+        self
+    }
+
     pub fn requires<S: Service>(mut self, minimum_minor: u16) -> Self {
         self.imports.push(Import::of::<S>(minimum_minor));
+        self
+    }
+
+    pub fn requires_named<S: Service>(mut self, name: &'static str, minimum_minor: u16) -> Self {
+        self.imports.push(Import::named::<S>(name, minimum_minor));
         self
     }
 
@@ -166,19 +229,20 @@ impl Catalog {
             .map(|export| export.0)
             .chain(manifest.imports.iter().map(|import| import.0))
         {
+            let service = contract.key.service;
             if let Some(&(marker, registered_by)) = self
                 .services
-                .get(&contract.id)
-                .or_else(|| services.get(&contract.id))
+                .get(&service)
+                .or_else(|| services.get(&service))
                 && marker != contract.marker
             {
                 return Err(AssemblyError::ServiceContractMismatch {
-                    service: contract.id,
+                    service,
                     registered_by,
                     component: manifest.id,
                 });
             }
-            services.insert(contract.id, (contract.marker, manifest.id));
+            services.insert(service, (contract.marker, manifest.id));
         }
         let mut topics = BTreeMap::new();
         for contract in manifest.emits.iter().chain(&manifest.observes) {
@@ -235,17 +299,19 @@ impl Catalog {
             }
             for Export(contract) in &manifest.exports {
                 let binding = ServiceBinding {
-                    service: contract.id,
+                    service: contract.key.service,
+                    name: contract.key.name,
                     provider: component,
                     offered_minor: contract.minor,
                     consumers: Vec::new(),
                 };
-                if let Some(other) = bindings.insert(contract.id, binding) {
+                if let Some(other) = bindings.insert(contract.key, binding) {
                     return Err(AssemblyError::ConflictingProviders {
-                        service: contract.id,
+                        service: contract.key.service,
                         first: other.provider,
                         second: component,
-                    });
+                    }
+                    .with_name(contract.key.name));
                 }
             }
         }
@@ -254,21 +320,22 @@ impl Catalog {
         for (&component, manifest) in &manifests {
             let mut upstream = BTreeSet::new();
             for Import(required) in &manifest.imports {
-                let binding =
-                    bindings
-                        .get_mut(&required.id)
-                        .ok_or(AssemblyError::MissingService {
-                            component,
-                            service: required.id,
-                        })?;
+                let binding = bindings.get_mut(&required.key).ok_or_else(|| {
+                    AssemblyError::MissingService {
+                        component,
+                        service: required.key.service,
+                    }
+                    .with_name(required.key.name)
+                })?;
                 if binding.offered_minor < required.minor {
                     return Err(AssemblyError::VersionMismatch {
                         component,
                         provider: binding.provider,
-                        service: required.id,
+                        service: required.key.service,
                         required_minor: required.minor,
                         offered_minor: binding.offered_minor,
-                    });
+                    }
+                    .with_name(required.key.name));
                 }
                 binding.record_consumer(component, required.minor);
                 upstream.insert(binding.provider);
@@ -295,12 +362,20 @@ pub struct ServiceConsumer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceBinding {
     pub service: ServiceId,
+    pub name: Option<&'static str>,
     pub provider: &'static str,
     pub offered_minor: u16,
     pub consumers: Vec<ServiceConsumer>,
 }
 
 impl ServiceBinding {
+    pub fn key(&self) -> ServiceKey {
+        ServiceKey {
+            service: self.service,
+            name: self.name,
+        }
+    }
+
     fn record_consumer(&mut self, component: &'static str, required_minor: u16) {
         if let Some(last) = self
             .consumers
@@ -483,7 +558,23 @@ pub enum AssemblyError {
         required_minor: u16,
         offered_minor: u16,
     },
+    NamedService {
+        name: &'static str,
+        error: Box<AssemblyError>,
+    },
     DependencyCycle(Vec<&'static str>),
+}
+
+impl AssemblyError {
+    fn with_name(self, name: Option<&'static str>) -> Self {
+        match name {
+            Some(name) => Self::NamedService {
+                name,
+                error: Box::new(self),
+            },
+            None => self,
+        }
+    }
 }
 
 impl fmt::Display for AssemblyError {
@@ -534,9 +625,17 @@ impl fmt::Display for AssemblyError {
                     "{component} needs {service}.{required_minor}, but {provider} provides {service}.{offered_minor}"
                 )
             }
+            Self::NamedService { name, error } => write!(f, "{error} (service name {name})"),
             Self::DependencyCycle(cycle) => write!(f, "dependency cycle {}", cycle.join(" -> ")),
         }
     }
 }
 
-impl Error for AssemblyError {}
+impl Error for AssemblyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NamedService { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}

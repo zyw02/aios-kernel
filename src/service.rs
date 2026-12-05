@@ -5,12 +5,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::runtime::{Generation, State};
-use crate::{ComponentEvents, Manifest, Service, ServiceId, TaskCancellation};
+use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
 
 pub type ComponentError = Box<dyn Error + Send + Sync>;
 pub type StartResult = Result<(), ComponentError>;
 pub(crate) type Cleanup = Box<dyn for<'call> FnOnce(CallContext<'call>) -> StartResult + Send>;
-pub(crate) type Bindings = BTreeMap<ServiceId, Weak<Binding>>;
+pub(crate) type Bindings = BTreeMap<ServiceKey, Weak<Binding>>;
 
 pub(crate) struct Binding {
     owner: Arc<Manifest>,
@@ -18,11 +18,11 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn matches<S: Service>(&self) -> bool {
+    pub(crate) fn matches<S: Service>(&self, key: ServiceKey) -> bool {
         self.owner
             .exports
             .iter()
-            .any(|export| export.matches::<S>())
+            .any(|export| export.matches::<S>(key))
     }
 
     pub(crate) fn component(&self) -> &'static str {
@@ -32,7 +32,7 @@ impl Binding {
 
 pub(crate) struct Started {
     pub(crate) manifest: Arc<Manifest>,
-    pub(crate) bindings: BTreeMap<ServiceId, Arc<Binding>>,
+    pub(crate) bindings: BTreeMap<ServiceKey, Arc<Binding>>,
     pub(crate) cleanup: Vec<Cleanup>,
 }
 
@@ -67,16 +67,40 @@ impl StartContext<'_> {
         self.context().with_dependency::<S, R>(run)
     }
 
+    pub fn with_dependency_named<S: Service, R>(
+        &self,
+        name: &'static str,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        self.context().with_dependency_named::<S, R>(name, run)
+    }
+
     /// Install a declared implementation into the private, prepared assembly.
     pub fn publish<S: Service>(&mut self, service: Box<S::Api>) -> StartResult {
+        self.publish_key::<S>(ServiceKey::unnamed(S::ID), service)
+    }
+
+    /// Install the implementation for a named declaration.
+    pub fn publish_named<S: Service>(
+        &mut self,
+        name: &'static str,
+        service: Box<S::Api>,
+    ) -> StartResult {
+        self.publish_key::<S>(ServiceKey::named(S::ID, name), service)
+    }
+
+    fn publish_key<S: Service>(&mut self, key: ServiceKey, service: Box<S::Api>) -> StartResult {
         let manifest = &self.component.manifest;
-        if !manifest.exports.iter().any(|export| export.matches::<S>()) {
-            return Err(format!("{} did not declare export {}", manifest.id, S::ID).into());
+        if !manifest
+            .exports
+            .iter()
+            .any(|export| export.matches::<S>(key))
+        {
+            return Err(format!("{} did not declare export {key}", manifest.id).into());
         }
-        let std::collections::btree_map::Entry::Vacant(entry) =
-            self.component.bindings.entry(S::ID)
+        let std::collections::btree_map::Entry::Vacant(entry) = self.component.bindings.entry(key)
         else {
-            return Err(format!("{} published {} twice", manifest.id, S::ID).into());
+            return Err(format!("{} published {key} twice", manifest.id).into());
         };
         entry.insert(Arc::new(Binding {
             owner: manifest.clone(),
@@ -115,18 +139,36 @@ impl CallContext<'_> {
         &self,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
+        self.with_dependency_key::<S, R>(ServiceKey::unnamed(S::ID), run)
+    }
+
+    /// Dispatch to the declared name in the same service view as the outer call.
+    pub fn with_dependency_named<S: Service, R>(
+        &self,
+        name: &'static str,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
+        self.with_dependency_key::<S, R>(ServiceKey::named(S::ID, name), run)
+    }
+
+    fn with_dependency_key<S: Service, R>(
+        &self,
+        key: ServiceKey,
+        run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
+    ) -> Result<R, CallError> {
         if !self
             .owner
             .imports
             .iter()
-            .any(|import| import.matches::<S>())
+            .any(|import| import.matches::<S>(key))
         {
             return Err(CallError::UndeclaredDependency {
                 component: self.owner.id,
-                service: S::ID,
-            });
+                service: key.service,
+            }
+            .with_name(key.name));
         }
-        invoke::<S, R>(self.bindings, self.generation, run)
+        invoke::<S, R>(self.bindings, self.generation, key, run)
     }
 
     /// Run owned background work under the calling component. Tasks are admitted
@@ -146,6 +188,7 @@ impl CallContext<'_> {
 pub struct ServiceHandle<S> {
     pub(crate) state: Weak<Mutex<State>>,
     pub(crate) scope: String,
+    pub(crate) key: ServiceKey,
     pub(crate) expected: Weak<Binding>,
     pub(crate) marker: std::marker::PhantomData<fn() -> S>,
 }
@@ -175,24 +218,25 @@ impl<S: Service> ServiceHandle<S> {
             state
                 .lock()
                 .expect("kernel state")
-                .admit(&self.scope, S::ID, &self.expected)?;
+                .admit(&self.scope, self.key, &self.expected)?;
         drop(state);
         let generation = admission.generation();
-        invoke::<S, R>(&generation.bindings, Some(generation), run)
+        invoke::<S, R>(&generation.bindings, Some(generation), self.key, run)
     }
 }
 
 fn invoke<S: Service, R>(
     bindings: &Bindings,
     generation: Option<&Arc<Generation>>,
+    key: ServiceKey,
     run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
 ) -> Result<R, CallError> {
     let binding = bindings
-        .get(&S::ID)
+        .get(&key)
         .and_then(Weak::upgrade)
-        .ok_or(CallError::Unavailable(S::ID))?;
-    if !binding.matches::<S>() {
-        return Err(CallError::InterfaceMismatch(S::ID));
+        .ok_or_else(|| CallError::Unavailable(key.service).with_name(key.name))?;
+    if !binding.matches::<S>(key) {
+        return Err(CallError::InterfaceMismatch(key.service).with_name(key.name));
     }
     if let Some(generation) = generation {
         generation.provider_available(binding.component())?;
@@ -200,7 +244,7 @@ fn invoke<S: Service, R>(
     let api = binding
         .service
         .downcast_ref::<Box<S::Api>>()
-        .ok_or(CallError::InterfaceMismatch(S::ID))?;
+        .ok_or_else(|| CallError::InterfaceMismatch(key.service).with_name(key.name))?;
     Ok(run(
         api,
         CallContext {
@@ -221,9 +265,25 @@ pub enum CallError {
         component: &'static str,
         service: ServiceId,
     },
+    NamedService {
+        name: &'static str,
+        error: Box<CallError>,
+    },
     TaskOutsideCall,
     TaskLimit(usize),
     TaskStart(String),
+}
+
+impl CallError {
+    fn with_name(self, name: Option<&'static str>) -> Self {
+        match name {
+            Some(name) => Self::NamedService {
+                name,
+                error: Box::new(self),
+            },
+            None => self,
+        }
+    }
 }
 
 impl fmt::Display for CallError {
@@ -236,6 +296,7 @@ impl fmt::Display for CallError {
             Self::UndeclaredDependency { component, service } => {
                 write!(f, "{component} did not declare dependency {service}")
             }
+            Self::NamedService { name, error } => write!(f, "{error} (service name {name})"),
             Self::TaskOutsideCall => {
                 f.write_str("background work requires a committed service call")
             }
@@ -247,4 +308,11 @@ impl fmt::Display for CallError {
     }
 }
 
-impl Error for CallError {}
+impl Error for CallError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NamedService { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}

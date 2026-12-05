@@ -6,7 +6,7 @@ use crate::exclusive::ExclusiveLease;
 use crate::runtime::run_component;
 use crate::service::{Binding, Bindings, Cleanup, Started};
 use crate::task::{InstanceId, TaskOwner};
-use crate::{CallContext, CleanupFailure, Manifest, Plan, ServiceId};
+use crate::{CallContext, CleanupFailure, Manifest, Plan, ServiceKey};
 
 pub(crate) type Owners = BTreeMap<&'static str, Arc<TaskOwner>>;
 
@@ -20,7 +20,7 @@ pub(crate) struct Resources {
 
 struct Instance {
     manifest: Arc<Manifest>,
-    bindings: BTreeMap<ServiceId, Arc<Binding>>,
+    bindings: BTreeMap<ServiceKey, Arc<Binding>>,
     cleanup: Mutex<Vec<Cleanup>>,
     task_owner: Arc<TaskOwner>,
     configuration: Option<Arc<()>>,

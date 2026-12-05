@@ -18,7 +18,7 @@ use crate::{
     ComponentEvents, ComponentInstance, ComponentSelection, ComponentState, EventBatch,
     EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
     RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceHandle,
-    ServiceId, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
+    ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskCancellation,
 };
 
 type Start =
@@ -233,7 +233,7 @@ impl State {
     pub(crate) fn admit(
         &self,
         scope: &str,
-        service: ServiceId,
+        service: ServiceKey,
         expected: &Weak<Binding>,
     ) -> Result<Admission, CallError> {
         let generation = self
@@ -957,7 +957,7 @@ impl Kernel {
             });
             let result = result.and_then(|()| {
                 for export in &manifest.exports {
-                    let service = export.id();
+                    let service = export.key();
                     if !component.bindings.contains_key(&service) {
                         return Err(format!("declared service {service} was not published"));
                     }
@@ -1171,9 +1171,22 @@ impl Kernel {
     }
 
     pub fn service<S: Service>(&self, scope: &str) -> Option<ServiceHandle<S>> {
+        self.service_key::<S>(scope, ServiceKey::unnamed(S::ID))
+    }
+
+    /// Acquire the current service for this name and interface.
+    pub fn service_named<S: Service>(
+        &self,
+        scope: &str,
+        name: &'static str,
+    ) -> Option<ServiceHandle<S>> {
+        self.service_key::<S>(scope, ServiceKey::named(S::ID, name))
+    }
+
+    fn service_key<S: Service>(&self, scope: &str, key: ServiceKey) -> Option<ServiceHandle<S>> {
         let state = self.state.lock().expect("kernel state");
         let generation = state.scopes.get(scope)?.active.as_ref()?;
-        self.service_handle::<S>(scope, generation)
+        self.service_handle::<S>(scope, generation, key)
     }
 
     /// Acquire a service from the assembly inspected by the caller. If the
@@ -1181,6 +1194,23 @@ impl Kernel {
     pub fn service_at<S: Service>(
         &self,
         snapshot: &RegistrySnapshot,
+    ) -> Result<Option<ServiceHandle<S>>, StaleRegistry> {
+        self.service_key_at::<S>(snapshot, ServiceKey::unnamed(S::ID))
+    }
+
+    /// Acquire a named service only from the inspected scope revision.
+    pub fn service_named_at<S: Service>(
+        &self,
+        snapshot: &RegistrySnapshot,
+        name: &'static str,
+    ) -> Result<Option<ServiceHandle<S>>, StaleRegistry> {
+        self.service_key_at::<S>(snapshot, ServiceKey::named(S::ID, name))
+    }
+
+    fn service_key_at<S: Service>(
+        &self,
+        snapshot: &RegistrySnapshot,
+        key: ServiceKey,
     ) -> Result<Option<ServiceHandle<S>>, StaleRegistry> {
         let state = self.state.lock().expect("kernel state");
         let scope = state
@@ -1191,24 +1221,25 @@ impl Kernel {
         Ok(scope
             .active
             .as_ref()
-            .and_then(|generation| self.service_handle::<S>(&snapshot.scope, generation)))
+            .and_then(|generation| self.service_handle::<S>(&snapshot.scope, generation, key)))
     }
 
     fn service_handle<S: Service>(
         &self,
         scope: &str,
         generation: &Generation,
+        key: ServiceKey,
     ) -> Option<ServiceHandle<S>> {
-        let expected = generation.bindings.get(&S::ID)?;
+        let expected = generation.bindings.get(&key)?;
         let binding = expected.upgrade()?;
-        (binding.matches::<S>() && generation.provider_available(binding.component()).is_ok()).then(
-            || ServiceHandle {
+        (binding.matches::<S>(key) && generation.provider_available(binding.component()).is_ok())
+            .then(|| ServiceHandle {
                 state: Arc::downgrade(&self.state),
                 scope: scope.to_owned(),
+                key,
                 expected: expected.clone(),
                 marker: std::marker::PhantomData,
-            },
-        )
+            })
     }
 
     /// Wait up to `budget` for retired calls to drain, then run ready cleanups.

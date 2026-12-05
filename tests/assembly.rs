@@ -1,4 +1,6 @@
-use aios_kernel::{AssemblyError, Catalog, Manifest, Service, ServiceConsumer, ServiceId};
+use aios_kernel::{
+    AssemblyError, Catalog, Manifest, Service, ServiceConsumer, ServiceId, ServiceKey,
+};
 
 struct Store;
 impl Service for Store {
@@ -109,7 +111,7 @@ fn a_service_identity_keeps_one_rust_contract_across_the_catalog() {
         catalog.register(
             Manifest::new("colliding")
                 .provides::<Index>(0)
-                .provides::<NameCollision>(1)
+                .provides_named::<NameCollision>("archive", 1)
         ),
         Err(AssemblyError::ServiceContractMismatch {
             component: "colliding",
@@ -136,6 +138,75 @@ fn plan_requires_an_explicit_provider_choice() {
             service: Store::ID,
             first: "store-a",
             second: "store-b",
+        }
+    );
+}
+
+#[test]
+fn named_service_requirements_resolve_each_provider_and_version_separately() {
+    let catalog = catalog([
+        Manifest::new("active-store").provides_named::<Store>("active", 1),
+        Manifest::new("archive-store").provides_named::<Store>("archive", 2),
+        Manifest::new("old-archive").provides_named::<Store>("archive", 0),
+        Manifest::new("default-store").provides::<Store>(2),
+        Manifest::new("reader")
+            .requires_named::<Store>("active", 1)
+            .requires_named::<Store>("archive", 1),
+    ]);
+    let plan = catalog
+        .plan(&["reader", "archive-store", "active-store"])
+        .unwrap();
+    assert_eq!(
+        plan.startup_order(),
+        ["active-store", "archive-store", "reader"]
+    );
+    let bindings: Vec<_> = plan
+        .bindings()
+        .map(|binding| (binding.key(), binding.provider))
+        .collect();
+    assert_eq!(
+        bindings,
+        [
+            (ServiceKey::named(Store::ID, "active"), "active-store"),
+            (ServiceKey::named(Store::ID, "archive"), "archive-store"),
+        ]
+    );
+    assert_eq!(
+        catalog
+            .plan(&["reader", "active-store", "default-store"])
+            .unwrap_err(),
+        AssemblyError::NamedService {
+            name: "archive",
+            error: Box::new(AssemblyError::MissingService {
+                component: "reader",
+                service: Store::ID
+            }),
+        }
+    );
+    assert_eq!(
+        catalog
+            .plan(&["reader", "active-store", "old-archive"])
+            .unwrap_err(),
+        AssemblyError::NamedService {
+            name: "archive",
+            error: Box::new(AssemblyError::VersionMismatch {
+                component: "reader",
+                provider: "old-archive",
+                service: Store::ID,
+                required_minor: 1,
+                offered_minor: 0,
+            }),
+        }
+    );
+    assert_eq!(
+        catalog.plan(&["archive-store", "old-archive"]).unwrap_err(),
+        AssemblyError::NamedService {
+            name: "archive",
+            error: Box::new(AssemblyError::ConflictingProviders {
+                service: Store::ID,
+                first: "archive-store",
+                second: "old-archive",
+            }),
         }
     );
 }
