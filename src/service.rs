@@ -6,6 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::assembly::DependencyRoutes;
 use crate::runtime::{Admission, Generation, State};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskCancellation};
 
@@ -14,7 +15,21 @@ pub type StartResult = Result<(), ComponentError>;
 /// An asynchronous operation that may borrow its service for one admitted call.
 pub type ServiceFuture<'call, R> = Pin<Box<dyn Future<Output = R> + Send + 'call>>;
 pub(crate) type Cleanup = Box<dyn for<'call> FnOnce(CallContext<'call>) -> StartResult + Send>;
-pub(crate) type Bindings = BTreeMap<ServiceKey, Weak<Binding>>;
+
+#[derive(Clone)]
+pub(crate) struct Bindings {
+    pub(crate) services: BTreeMap<ServiceKey, Weak<Binding>>,
+    routes: Arc<DependencyRoutes>,
+}
+
+impl Bindings {
+    pub(crate) fn new(routes: Arc<DependencyRoutes>) -> Self {
+        Self {
+            services: BTreeMap::new(),
+            routes,
+        }
+    }
+}
 
 pub(crate) struct Binding {
     owner: Arc<Manifest>,
@@ -186,8 +201,8 @@ impl CallContext<'_> {
         key: ServiceKey,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> R,
     ) -> Result<R, CallError> {
-        let binding = self.dependency::<S>(key)?;
-        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, key)?;
+        let (target, binding) = self.dependency::<S>(key)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, target)?;
         Ok(run(api, context))
     }
 
@@ -215,12 +230,15 @@ impl CallContext<'_> {
         key: ServiceKey,
         run: impl for<'call> FnOnce(&'call S::Api, CallContext<'call>) -> ServiceFuture<'call, R>,
     ) -> Result<R, CallError> {
-        let binding = self.dependency::<S>(key)?;
-        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, key)?;
+        let (target, binding) = self.dependency::<S>(key)?;
+        let (api, context) = binding.invocation::<S>(self.bindings, self.generation, target)?;
         Ok(run(api, context).await)
     }
 
-    fn dependency<S: Service>(&self, key: ServiceKey) -> Result<Arc<Binding>, CallError> {
+    fn dependency<S: Service>(
+        &self,
+        key: ServiceKey,
+    ) -> Result<(ServiceKey, Arc<Binding>), CallError> {
         if !self
             .owner
             .imports
@@ -233,7 +251,16 @@ impl CallContext<'_> {
             }
             .with_name(key.name));
         }
-        resolve_binding(self.bindings, key)
+        let target = self
+            .bindings
+            .routes
+            .get(self.owner.id)
+            .and_then(|routes| routes.get(&key))
+            .copied()
+            .unwrap_or(key);
+        let binding = resolve_binding(self.bindings, target)
+            .map_err(|_| CallError::Unavailable(key.service).with_name(key.name))?;
+        Ok((target, binding))
     }
 
     /// Run owned background work under the calling component. Tasks are admitted
@@ -327,6 +354,7 @@ impl<S: Service> ServiceHandle<S> {
 
 fn resolve_binding(bindings: &Bindings, key: ServiceKey) -> Result<Arc<Binding>, CallError> {
     bindings
+        .services
         .get(&key)
         .and_then(Weak::upgrade)
         .ok_or_else(|| CallError::Unavailable(key.service).with_name(key.name))

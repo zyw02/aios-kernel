@@ -42,6 +42,7 @@ FMEA 条目按功能记录失效、影响、处理与证据。严重程度取决
 | K27 | 批次校验失败留下部分声明，或准备中的组件读到不一致的清单和工厂 | 先在私有快照校验整个批次，再发布完整注册表。候选准备始终使用同一份注册快照 | `a_live_catalog_update_preserves_preparing_assemblies_and_registers_new_dependencies`、`failure_in_a_runtime_batch_keeps_every_declaration_out_of_the_catalog` |
 | K28 | 仍在使用的组件被撤销，或同名重新登记后沿用旧工厂和旧就绪状态 | 撤销前原子检查所有作用域持有关系。准备前复核工厂身份。撤销时废止待提交的旧可用性报告 | TLA+ `OutstandingWorkRetainsItsRegistration`，以及持有检查、旧报告和旧规划的 Rust 回归测试 |
 | K29 | 可选服务失效造成可降级组件停摆，或降级后仍绑定失效提供者 | 只沿必须依赖传播撤回。已进入的服务调用在访问可选依赖时继续检查可用性。重组按最新的实际依赖重建 | `optional_imports_allow_absence_and_check_selected_provider_versions`、`losing_an_optional_provider_preserves_admission_and_rebuilds_changed_bindings` |
+| K30 | 提供者集合未变但依赖绑定已互换，导致错误复用消费者，或可选目标失效后接入未经选择的服务 | 规划时校验声明的依赖和实际地址，按消费者比较绑定。调用与清理读取接纳时所在修订的绑定。可选目标失效后保留已配置的地址 | `swapping_dependency_routes_rebuilds_consumers_and_preserves_admitted_views`、`optional_dependency_routes_keep_their_targets_after_provider_loss` |
 
 ## 形式化检查及范围
 

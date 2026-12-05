@@ -1,8 +1,9 @@
 use std::error::Error;
 use std::fmt;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
-use crate::ServiceBinding;
+use crate::assembly::DependencyRoutes;
+use crate::{ServiceBinding, ServiceKey};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScopePhase {
@@ -39,6 +40,7 @@ pub struct RegistrySnapshot {
     pub(crate) scope: String,
     pub(crate) revision: u64,
     pub(crate) incarnation: Weak<()>,
+    pub(crate) routes: Arc<DependencyRoutes>,
     pub phase: ScopePhase,
     pub components: Vec<ComponentInstance>,
     pub services: Vec<RegisteredService>,
@@ -51,6 +53,11 @@ impl RegistrySnapshot {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Return the explicitly configured address for an import in this snapshot.
+    pub fn dependency_target(&self, component: &str, declared: ServiceKey) -> Option<ServiceKey> {
+        self.routes.get(component)?.get(&declared).copied()
     }
 }
 

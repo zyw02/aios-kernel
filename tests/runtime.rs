@@ -8,8 +8,8 @@ use std::time::Duration;
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallError, CommitError, ComponentBatch, ComponentSelection,
     ComponentState, EventBatch, KernelBuilder, Manifest, PrepareError, ReconcileError, ScopeChange,
-    ScopeClosure, ScopePhase, Service, ServiceId, StaleRegistry, Suspension, SuspensionReason,
-    UnregisterError,
+    ScopeClosure, ScopePhase, Service, ServiceId, ServiceKey, StaleRegistry, Suspension,
+    SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -590,6 +590,216 @@ fn async_calls_keep_their_original_named_dependency_during_reconfiguration() {
         Poll::Ready(Ok(Ok("old".into())))
     );
     assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+}
+
+#[test]
+fn swapping_dependency_routes_rebuilds_consumers_and_preserves_admitted_views() {
+    let mut builder = KernelBuilder::new();
+    for (name, value) in [("short", "s"), ("long", "long")] {
+        builder
+            .register(
+                Manifest::new(name).provides_named::<Store>(name, 1),
+                move |ctx| ctx.publish_named::<Store>(name, Box::new(value.into())),
+            )
+            .unwrap();
+    }
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let cleanup_value = cleaned.clone();
+    builder
+        .register(
+            Manifest::new("view")
+                .requires_named::<Store>("first", 1)
+                .requires_named::<Store>("second", 1)
+                .provides::<View>(0),
+            move |ctx| {
+                let first = ctx.with_dependency_named::<Store, _>("first", |s, _| s.len())?;
+                let second = ctx.with_dependency_named::<Store, _>("second", |s, _| s.len())?;
+                let cleaned = cleanup_value.clone();
+                ctx.defer(move |call| {
+                    let first = call.with_dependency_named::<Store, _>("first", |s, _| s.len())?;
+                    cleaned.store(first, Ordering::Relaxed);
+                    Ok(())
+                });
+                ctx.publish::<View>(Box::new(first * 10 + second))
+            },
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let selection = |first, second| {
+        [
+            ComponentSelection::new("short"),
+            ComponentSelection::new("long"),
+            ComponentSelection::new("view")
+                .bind_dependency::<Store>(Some("first"), Some(first))
+                .bind_dependency::<Store>(Some("second"), Some(second)),
+        ]
+    };
+    let initial = selection("short", "long");
+    let first = ServiceKey::named(Store::ID, "first");
+    let short = ServiceKey::named(Store::ID, "short");
+    let long = ServiceKey::named(Store::ID, "long");
+    assert_eq!(
+        kernel
+            .plan_configured(&initial)
+            .unwrap()
+            .dependency_target("view", first),
+        Some(short)
+    );
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &initial).unwrap()),
+        Ok(1)
+    );
+    let snapshot = kernel.registry("scope").unwrap();
+    let short_handle = kernel.service_named::<Store>("scope", "short").unwrap();
+    let previous = kernel.service::<View>("scope").unwrap();
+    assert_eq!(previous.call(|value, _| *value), Ok(14));
+    let ready = Arc::new(AtomicBool::new(false));
+    let resume = ready.clone();
+    let mut call = std::pin::pin!(previous.call_async(move |_, call| {
+        Box::pin(async move {
+            poll_fn(|_| {
+                if resume.load(Ordering::Relaxed) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            call.with_dependency_named_async::<Store, _>("first", |store, _| {
+                Box::pin(async move { store.clone() })
+            })
+            .await
+        })
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+
+    let swapped = selection("long", "short");
+    let report = kernel.reconcile_recorded_at(&snapshot, &swapped).unwrap();
+    assert_eq!(report.revision, 2);
+    let current = kernel.registry("scope").unwrap();
+    assert_eq!(snapshot.dependency_target("view", first), Some(short));
+    assert_eq!(current.dependency_target("view", first), Some(long));
+    assert_eq!(short_handle.call(|s, _| s.clone()), Ok("s".into()));
+    assert_eq!(previous.call(|_, _| ()), Err(CallError::Retired));
+    let view = kernel.service::<View>("scope").unwrap();
+    assert_eq!(view.call(|value, _| *value), Ok(41));
+    assert_eq!(
+        view.call(|_, ctx| ctx.with_dependency_named::<Store, _>("long", |_, _| ())),
+        Ok(Err(CallError::NamedService {
+            name: "long",
+            error: Box::new(CallError::UndeclaredDependency {
+                component: "view",
+                service: Store::ID,
+            }),
+        }))
+    );
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&current, &swapped)
+            .unwrap()
+            .revision,
+        2
+    );
+
+    ready.store(true, Ordering::Relaxed);
+    assert_eq!(
+        call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(Ok("s".into())))
+    );
+    assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    assert_eq!(cleaned.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn optional_dependency_routes_keep_their_targets_after_provider_loss() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "default", "default");
+    builder
+        .register(
+            Manifest::new("optional").provides_named::<Store>("history", 2),
+            |ctx| ctx.publish_named::<Store>("history", Box::new("history".into())),
+        )
+        .unwrap();
+    builder
+        .register(
+            Manifest::new("view")
+                .uses_optional::<Store>(2)
+                .provides::<View>(0),
+            |ctx| ctx.publish::<View>(Box::new(0)),
+        )
+        .unwrap();
+    let kernel = builder.build();
+    let mut choices = [
+        ComponentSelection::new("default"),
+        ComponentSelection::new("optional"),
+        ComponentSelection::new("view").bind_dependency::<Store>(None, Some("history")),
+    ];
+    let mut invalid = choices.clone();
+    invalid[2] = invalid[2]
+        .clone()
+        .bind_dependency::<Store>(Some("unknown"), None);
+    assert!(matches!(
+        kernel.plan_configured(&invalid),
+        Err(PrepareError::Plan(
+            AssemblyError::UndeclaredDependencyRoute {
+                component: "view",
+                key: ServiceKey {
+                    name: Some("unknown"),
+                    ..
+                },
+            }
+        ))
+    ));
+    invalid[2] = choices[2].clone().bind_dependency::<Store>(None, None);
+    assert!(matches!(
+        kernel.plan_configured(&invalid),
+        Err(PrepareError::Plan(AssemblyError::VersionMismatch {
+            component: "view",
+            provider: "default",
+            required_minor: 2,
+            offered_minor: 1,
+            ..
+        }))
+    ));
+    assert_eq!(
+        kernel.commit(kernel.prepare_configured("scope", &choices).unwrap()),
+        Ok(1)
+    );
+    let read = || {
+        kernel
+            .service::<View>("scope")
+            .unwrap()
+            .call(|_, call| call.with_dependency::<Store, _>(|store, _| store.clone()))
+            .unwrap()
+    };
+    assert_eq!(read(), Ok("history".into()));
+    let initial = kernel.registry("scope").unwrap();
+    let lost = kernel.begin_availability_observation(&initial).unwrap();
+    kernel
+        .report_availability(lost, &["default", "view"])
+        .unwrap();
+    assert_eq!(read(), Err(CallError::Withdrawn("optional")));
+    let observed = kernel.registry("scope").unwrap();
+    let report = kernel.reconcile_recorded_at(&observed, &choices).unwrap();
+    assert_eq!(report.revision, 3);
+    let current = kernel.registry("scope").unwrap();
+    assert_eq!(
+        current.dependency_target("view", ServiceKey::unnamed(Store::ID)),
+        Some(ServiceKey::named(Store::ID, "history"))
+    );
+    assert_eq!(read(), Err(CallError::Unavailable(Store::ID)));
+    assert!(kernel.service::<Store>("scope").is_some());
+
+    choices.swap(1, 2);
+    let without_provider = &choices[..2];
+    assert_eq!(
+        kernel
+            .reconcile_recorded_at(&current, without_provider)
+            .unwrap()
+            .revision,
+        3
+    );
 }
 
 #[test]

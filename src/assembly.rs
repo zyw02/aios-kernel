@@ -2,7 +2,9 @@ use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::configuration::ImportRoutes;
 use crate::{Topic, TopicContract, TopicId};
 
 /// The stable name and major version of a service interface.
@@ -324,13 +326,36 @@ impl Catalog {
 
     /// Resolve one scope's selected components without executing component code.
     pub fn plan(&self, selected: &[&str]) -> Result<Plan, AssemblyError> {
+        self.plan_selection(selected.iter().map(|&name| (name, None)))
+    }
+
+    pub(crate) fn plan_selection<'a>(
+        &self,
+        selected: impl IntoIterator<Item = (&'a str, Option<&'a ImportRoutes>)>,
+    ) -> Result<Plan, AssemblyError> {
         let mut manifests = BTreeMap::new();
-        for name in selected {
+        let mut routes = DependencyRoutes::new();
+        for (name, overrides) in selected {
             let manifest = self
                 .manifest(name)
-                .ok_or_else(|| AssemblyError::UnknownComponent((*name).to_owned()))?;
+                .ok_or_else(|| AssemblyError::UnknownComponent(name.to_owned()))?;
             if manifests.insert(manifest.id, manifest).is_some() {
                 return Err(AssemblyError::DuplicateSelection(manifest.id));
+            }
+            if let Some(overrides) = overrides.filter(|routes| !routes.is_empty()) {
+                for &key in overrides.keys() {
+                    if !manifest
+                        .imports
+                        .iter()
+                        .any(|import| import.contract.key == key)
+                    {
+                        return Err(AssemblyError::UndeclaredDependencyRoute {
+                            component: manifest.id,
+                            key,
+                        });
+                    }
+                }
+                routes.insert(manifest.id, overrides.clone());
             }
         }
 
@@ -369,13 +394,18 @@ impl Catalog {
         for (&component, manifest) in &manifests {
             let mut upstream = DependencyEdges::new();
             for &Import { contract, required } in &manifest.imports {
-                let Some(binding) = bindings.get_mut(&contract.key) else {
+                let target = routes
+                    .get(component)
+                    .and_then(|routes| routes.get(&contract.key))
+                    .copied()
+                    .unwrap_or(contract.key);
+                let Some(binding) = bindings.get_mut(&target) else {
                     if required {
                         return Err(AssemblyError::MissingService {
                             component,
-                            service: contract.key.service,
+                            service: target.service,
                         }
-                        .with_name(contract.key.name));
+                        .with_name(target.name));
                     }
                     continue;
                 };
@@ -383,11 +413,11 @@ impl Catalog {
                     return Err(AssemblyError::VersionMismatch {
                         component,
                         provider: binding.provider,
-                        service: contract.key.service,
+                        service: target.service,
                         required_minor: contract.minor,
                         offered_minor: binding.offered_minor,
                     }
-                    .with_name(contract.key.name));
+                    .with_name(target.name));
                 }
                 binding.record_consumer(component, contract.minor, required);
                 *upstream.entry(binding.provider).or_default() |= required;
@@ -400,6 +430,7 @@ impl Catalog {
             ordered,
             dependencies,
             bindings: bindings.into_values().collect(),
+            routes: Arc::new(routes),
         })
     }
 }
@@ -449,12 +480,14 @@ impl ServiceBinding {
 
 // Presence orders startup and cleanup. The value determines fault propagation.
 pub(crate) type DependencyEdges = BTreeMap<&'static str, bool>;
+pub(crate) type DependencyRoutes = BTreeMap<&'static str, ImportRoutes>;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Plan {
     ordered: Vec<&'static str>,
     dependencies: BTreeMap<&'static str, DependencyEdges>,
     bindings: Vec<ServiceBinding>,
+    pub(crate) routes: Arc<DependencyRoutes>,
 }
 
 impl Plan {
@@ -464,6 +497,11 @@ impl Plan {
 
     pub fn bindings(&self) -> impl ExactSizeIterator<Item = &ServiceBinding> {
         self.bindings.iter()
+    }
+
+    /// Return the explicitly configured address for an import, if it was changed.
+    pub fn dependency_target(&self, component: &str, declared: ServiceKey) -> Option<ServiceKey> {
+        self.routes.get(component)?.get(&declared).copied()
     }
 
     pub(crate) fn dependencies(&self, component: &str) -> Option<&DependencyEdges> {
@@ -499,6 +537,7 @@ impl Plan {
                 .retain(|consumer| !blocked.contains(consumer.component));
             !blocked.contains(binding.provider)
         });
+        Arc::make_mut(&mut self.routes).retain(|component, _| !blocked.contains(component));
         (self, suspended)
     }
 
@@ -598,6 +637,10 @@ pub enum AssemblyError {
     TopicMismatch(TopicId),
     UnknownComponent(String),
     DuplicateSelection(&'static str),
+    UndeclaredDependencyRoute {
+        component: &'static str,
+        key: ServiceKey,
+    },
     ConflictingProviders {
         service: ServiceId,
         first: &'static str,
@@ -653,6 +696,9 @@ impl fmt::Display for AssemblyError {
             Self::TopicMismatch(id) => write!(f, "different Rust contracts for topic {id}"),
             Self::UnknownComponent(id) => write!(f, "component {id} is not registered"),
             Self::DuplicateSelection(id) => write!(f, "component {id} is selected twice"),
+            Self::UndeclaredDependencyRoute { component, key } => {
+                write!(f, "component {component} has no import for {key}")
+            }
             Self::ConflictingProviders {
                 service,
                 first,

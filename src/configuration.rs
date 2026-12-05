@@ -3,13 +3,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::{Service, ServiceKey};
+
 pub(crate) type Configurations = BTreeMap<&'static str, Configuration>;
+pub(crate) type ImportRoutes = BTreeMap<ServiceKey, ServiceKey>;
 
 /// Select a component for a native assembly, with its configuration if required.
 #[derive(Clone, Debug)]
 pub struct ComponentSelection<'a> {
     pub(crate) id: &'a str,
     pub(crate) configuration: Option<Configuration>,
+    pub(crate) routes: ImportRoutes,
 }
 
 impl<'a> ComponentSelection<'a> {
@@ -17,6 +21,7 @@ impl<'a> ComponentSelection<'a> {
         Self {
             id,
             configuration: None,
+            routes: ImportRoutes::new(),
         }
     }
 
@@ -30,7 +35,34 @@ impl<'a> ComponentSelection<'a> {
                 identity: Arc::new(()),
                 value: Arc::new(configuration),
             }),
+            routes: ImportRoutes::new(),
         }
+    }
+
+    /// Resolve a declared dependency through a different address of the same
+    /// service interface. `None` denotes the unnamed address. A later rule for
+    /// the same dependency replaces this one.
+    pub fn bind_dependency<S: Service>(
+        mut self,
+        declared: Option<&'static str>,
+        provided: Option<&'static str>,
+    ) -> Self {
+        let import = ServiceKey {
+            service: S::ID,
+            name: declared,
+        };
+        if declared == provided {
+            self.routes.remove(&import);
+        } else {
+            self.routes.insert(
+                import,
+                ServiceKey {
+                    name: provided,
+                    ..import
+                },
+            );
+        }
+        self
     }
 
     pub fn id(&self) -> &'a str {

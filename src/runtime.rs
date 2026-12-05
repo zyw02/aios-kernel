@@ -226,6 +226,7 @@ impl State {
         let generation = scope.active.as_ref().ok_or(CallError::Retired)?;
         let binding = generation
             .bindings
+            .services
             .get(&service)
             .filter(|binding| binding.ptr_eq(expected))
             .and_then(Weak::upgrade)
@@ -342,7 +343,10 @@ impl Scope {
         task_limit: usize,
         permit: PreparationPermit,
     ) -> Preparation {
-        let mut resources = Resources::new(selection.plan.startup_order().to_vec());
+        let mut resources = Resources::new(
+            selection.plan.startup_order().to_vec(),
+            selection.plan.routes.clone(),
+        );
         let task_pool = if let Some(previous) = &self.active {
             let activity = previous.gate.state.lock().expect("call gate");
             let previous_resources = previous.resources.lock().expect("assembly resources");
@@ -372,7 +376,7 @@ impl Scope {
             .map_or(selection.plan.startup_order().is_empty(), |current| {
                 let activity = current.gate.state.lock().expect("call gate");
                 activity.withdrawn.is_empty()
-                    && current.plan.startup_order() == selection.plan.startup_order()
+                    && current.plan == selection.plan
                     && current
                         .resources
                         .lock()
@@ -469,6 +473,10 @@ impl Scope {
             scope: name.to_owned(),
             revision,
             incarnation: Arc::downgrade(&self.identity),
+            routes: self
+                .active
+                .as_ref()
+                .map_or_else(Arc::default, |active| active.plan.routes.clone()),
             phase: self.phase,
             components,
             services,
@@ -712,10 +720,13 @@ impl Kernel {
         components: &ComponentBatch,
         selected: &[ComponentSelection<'_>],
     ) -> Result<ResolvedSelection, PrepareError> {
-        let names: Vec<_> = selected.iter().map(ComponentSelection::id).collect();
         let plan = components
             .catalog
-            .plan(&names)
+            .plan_selection(
+                selected
+                    .iter()
+                    .map(|choice| (choice.id, Some(&choice.routes))),
+            )
             .map_err(PrepareError::Plan)?;
         let mut configurations = Configurations::new();
         let mut factories = BTreeMap::new();
@@ -1318,7 +1329,7 @@ impl Kernel {
         generation: &Generation,
         key: ServiceKey,
     ) -> Option<ServiceHandle<S>> {
-        let expected = generation.bindings.get(&key)?;
+        let expected = generation.bindings.services.get(&key)?;
         let binding = expected.upgrade()?;
         (binding.matches::<S>(key) && generation.provider_available(binding.component()).is_ok())
             .then(|| ServiceHandle {

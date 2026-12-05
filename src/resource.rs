@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use crate::assembly::DependencyRoutes;
 use crate::configuration::{Configuration, Configurations};
 use crate::exclusive::ExclusiveLease;
 use crate::runtime::run_component;
@@ -28,16 +29,16 @@ struct Instance {
 }
 
 impl Resources {
-    pub(crate) fn new(order: Vec<&'static str>) -> Self {
+    pub(crate) fn new(order: Vec<&'static str>, routes: Arc<DependencyRoutes>) -> Self {
         Self {
             order,
             instances: BTreeMap::new(),
-            bindings: Bindings::new(),
+            bindings: Bindings::new(routes),
         }
     }
 
     fn insert(&mut self, instance: Arc<Instance>) {
-        self.bindings.extend(
+        self.bindings.services.extend(
             instance
                 .bindings
                 .iter()
@@ -80,6 +81,7 @@ impl Resources {
                 && !withdrawn.contains(id)
                 && Configuration::matches(instance.configuration.as_ref(), configurations.get(id))
                 && old_plan.dependencies(id) == plan.dependencies(id)
+                && old_plan.routes.get(id) == plan.routes.get(id)
                 && plan
                     .dependencies(id)
                     .expect("selected component")
@@ -105,7 +107,7 @@ impl Resources {
             .copied()
             .filter(|id| closure.contains(id))
             .collect();
-        let mut pinned = Self::new(order);
+        let mut pinned = Self::new(order, plan.routes.clone());
         for id in closure {
             pinned.insert(self.instances[id].clone());
         }
