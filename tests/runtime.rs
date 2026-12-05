@@ -1,16 +1,16 @@
 use std::future::{Future, pending, poll_fn};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Barrier, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aios_kernel::{
     AssemblyError, AvailabilityError, CallContext, CallError, CleanupFailure, CommitError,
     ComponentBatch, ComponentChange, ComponentSelection, ComponentState, EventBatch, Kernel,
-    KernelBuilder, Manifest, OpenScopeError, PrepareError, ReconcileError, RestartReason,
-    ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId, ServiceKey,
-    ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
+    KernelBuilder, Manifest, OpenScopeError, PreparationCancellation, PrepareError, ReconcileError,
+    RestartReason, ScopeChange, ScopeClosure, ScopeLimits, ScopePhase, Service, ServiceId,
+    ServiceKey, ServiceReference, StaleRegistry, Suspension, SuspensionReason, UnregisterError,
 };
 
 struct Store;
@@ -3876,6 +3876,198 @@ fn newer_commit_stops_following_startups_and_reports_interrupted_cleanup() {
             .pending,
         0
     );
+}
+
+#[test]
+fn host_cancellation_wakes_startup_and_rolls_back_only_its_candidate() {
+    let (entered, started) = mpsc::channel();
+    let cleanup_ran = Arc::new(AtomicBool::new(false));
+    let activation_ran = Arc::new(AtomicBool::new(false));
+    let follower_ran = Arc::new(AtomicBool::new(false));
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "still serving");
+    let cleaned = cleanup_ran.clone();
+    let activated = activation_ran.clone();
+    builder
+        .register(Manifest::new("slow").provides::<Store>(1), move |ctx| {
+            let cleaned = cleaned.clone();
+            ctx.defer(move |_| {
+                cleaned.store(true, Ordering::Relaxed);
+                Err("startup cleanup failed".into())
+            });
+            let activated = activated.clone();
+            ctx.spawn_on_activation("staged work", move |_| {
+                activated.store(true, Ordering::Relaxed);
+                Ok(())
+            })?;
+            assert!(!ctx.preparation_cancelled());
+            entered.send(())?;
+            assert!(ctx.wait_for_preparation_cancellation(Duration::from_secs(5)));
+            assert!(ctx.preparation_cancelled());
+            Err("component ended its cancelled startup".into())
+        })
+        .unwrap();
+    let reached = follower_ran.clone();
+    builder
+        .register(Manifest::new("follower").requires::<Store>(1), move |_| {
+            reached.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    kernel
+        .commit(kernel.prepare("device", &["store"]).unwrap())
+        .unwrap();
+    let handle = kernel.service::<Store>("device").unwrap();
+    let (_, mut events) = kernel.subscribe("device");
+
+    let control = PreparationCancellation::new();
+    let preparing = kernel.clone();
+    let signal = control.clone();
+    let worker = std::thread::spawn(move || {
+        let selected = [
+            ComponentSelection::new("slow"),
+            ComponentSelection::new("follower"),
+        ];
+        preparing.prepare_configured_cancellable("device", &selected, &signal)
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(kernel.scope_usage("device").unwrap().component_instances, 3);
+    assert_eq!(kernel.scope_usage("device").unwrap().managed_tasks, 1);
+    assert!(matches!(
+        kernel.prepare_configured_cancellable("unrelated", &[], &control),
+        Err(PrepareError::CancellationAlreadyUsed)
+    ));
+    assert_eq!(
+        handle.call(|value, _| value.clone()),
+        Ok("still serving".into())
+    );
+    assert!(control.cancel());
+    assert!(!control.cancel());
+    let Err(PrepareError::Interrupted { cause, cleanup }) = worker.join().unwrap() else {
+        panic!("cancellation must report failed cleanup");
+    };
+    assert_eq!(*cause, PrepareError::Cancelled);
+    assert_eq!(
+        cleanup,
+        [CleanupFailure {
+            component: "slow",
+            reason: "startup cleanup failed".into()
+        }]
+    );
+    assert!(cleanup_ran.load(Ordering::Relaxed));
+    assert!(!activation_ran.load(Ordering::Relaxed));
+    assert!(!follower_ran.load(Ordering::Relaxed));
+    let usage = kernel.scope_usage("device").unwrap();
+    assert_eq!(
+        (
+            usage.revision,
+            usage.preparations,
+            usage.component_instances,
+            usage.managed_tasks
+        ),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(
+        handle.call(|value, _| value.clone()),
+        Ok("still serving".into())
+    );
+    assert_eq!(
+        kernel.poll_events(&mut events).unwrap(),
+        EventBatch::Events(Vec::new())
+    );
+}
+
+#[test]
+fn cancelled_ready_preview_reports_cleanup_and_keeps_the_published_services() {
+    let mut builder = KernelBuilder::new();
+    register_store(&mut builder, "store", "before");
+    let owner = Arc::new(Mutex::new(Weak::<Kernel>::new()));
+    let observer = owner.clone();
+    builder
+        .register(
+            Manifest::new("candidate").provides::<Store>(1),
+            move |ctx| {
+                let observer = observer.clone();
+                ctx.defer(move |_| {
+                    let kernel = observer.lock().unwrap().upgrade().unwrap();
+                    assert_eq!(kernel.status("device").revision, 1);
+                    Err("deferred cleanup failed".into())
+                });
+                ctx.publish::<Store>(Box::new("candidate".into()))
+            },
+        )
+        .unwrap();
+    let kernel = Arc::new(builder.build());
+    *owner.lock().unwrap() = Arc::downgrade(&kernel);
+    kernel
+        .commit(kernel.prepare("device", &["store"]).unwrap())
+        .unwrap();
+    let live = kernel.service::<Store>("device").unwrap();
+    let snapshot = kernel.registry("device").unwrap();
+    let selection = [ComponentSelection::new("candidate")];
+    let pre_cancelled = PreparationCancellation::new();
+    assert!(pre_cancelled.cancel());
+    assert!(matches!(
+        kernel.prepare_configured_cancellable("device", &selection, &pre_cancelled),
+        Err(PrepareError::Cancelled)
+    ));
+    assert_eq!(kernel.scope_usage("device").unwrap().component_instances, 1);
+    let control = PreparationCancellation::new();
+    let preview = kernel.preview_configured_at(&snapshot, &selection).unwrap();
+    let prepared = kernel
+        .prepare_preview_cancellable(preview, &control)
+        .unwrap();
+    assert!(control.cancel());
+    assert_eq!(
+        kernel.commit(prepared),
+        Err(CommitError::Cancelled {
+            cleanup: vec![CleanupFailure {
+                component: "candidate",
+                reason: "deferred cleanup failed".into()
+            }]
+        })
+    );
+    assert_eq!(live.call(|data, _| data.clone()), Ok("before".into()));
+    assert_eq!(kernel.scope_usage("device").unwrap().component_instances, 1);
+    assert!(matches!(
+        kernel.prepare_configured_cancellable("device", &selection, &control),
+        Err(PrepareError::Cancelled)
+    ));
+}
+
+#[test]
+fn cancellation_and_publication_have_a_single_winner() {
+    let kernel = KernelBuilder::new().build();
+    for _ in 0..32 {
+        let control = PreparationCancellation::new();
+        let before = kernel.status("device").revision;
+        let prepared = kernel
+            .prepare_configured_cancellable("device", &[], &control)
+            .unwrap();
+        let barrier = Barrier::new(2);
+        let (cancelled, result) = std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                barrier.wait();
+                control.cancel()
+            });
+            barrier.wait();
+            let result = kernel.commit(prepared);
+            (request.join().unwrap(), result)
+        });
+        if cancelled {
+            assert_eq!(result, Err(CommitError::Cancelled { cleanup: vec![] }));
+            assert_eq!(kernel.status("device").revision, before);
+        } else {
+            assert_eq!(result, Ok(before + 1));
+            assert_eq!(kernel.status("device").revision, before + 1);
+            assert!(matches!(
+                kernel.prepare_configured_cancellable("device", &[], &control),
+                Err(PrepareError::CancellationAlreadyUsed)
+            ));
+        }
+        assert_eq!(kernel.collect_retired(Duration::ZERO).pending, 0);
+    }
 }
 
 #[test]

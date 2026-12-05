@@ -12,6 +12,7 @@ use crate::component_batch::{Factory, FactoryRegistration};
 use crate::configuration::Configurations;
 use crate::exclusive::ExclusiveResources;
 use crate::message::{EventWaits, MessageLimits, Messages, WakeBatch};
+use crate::preparation_cancellation::PreparationAttempt;
 use crate::quota::{InstancePermits, Permit, Quota, ScopeLimits};
 use crate::resource::{Owners, Resources};
 use crate::service::{Binding, Bindings, Started};
@@ -22,9 +23,9 @@ use crate::{
     AssemblyError, AvailabilityError, AvailabilityObservation, CallError, Catalog, CommitEvent,
     ComponentBatch, ComponentEvents, ComponentInstance, ComponentSelection, ComponentState,
     EventBatch, EventCursor, EventError, ExclusiveResourceFailure, Manifest, MessageError, Plan,
-    RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service, ServiceFuture,
-    ServiceHandle, ServiceKey, StaleRegistry, StartContext, StartResult, Suspension, TaskContext,
-    UnregisterError,
+    PreparationCancellation, RegisteredService, RegistrySnapshot, ScopeChange, ScopePhase, Service,
+    ServiceFuture, ServiceHandle, ServiceKey, StaleRegistry, StartContext, StartResult, Suspension,
+    TaskContext, UnregisterError,
 };
 
 struct ResolvedSelection {
@@ -989,7 +990,19 @@ impl Kernel {
         scope: &str,
         selected: &[ComponentSelection<'_>],
     ) -> Result<Prepared, PrepareError> {
-        self.prepare_selection(scope, selected, None)
+        self.prepare_selection(scope, selected, None, None)
+    }
+
+    /// Prepare a selection with one-shot host cancellation. Components can
+    /// cooperate through their startup context. Cancellation prevents publication
+    /// if accepted before the commit claims the attempt.
+    pub fn prepare_configured_cancellable(
+        &self,
+        scope: &str,
+        selected: &[ComponentSelection<'_>],
+        cancellation: &PreparationCancellation,
+    ) -> Result<Prepared, PrepareError> {
+        self.prepare_selection(scope, selected, None, Some(cancellation.begin()?))
     }
 
     /// Prepare a configured selection only if the inspected scope is still current.
@@ -998,7 +1011,7 @@ impl Kernel {
         snapshot: &RegistrySnapshot,
         selected: &[ComponentSelection<'_>],
     ) -> Result<Prepared, PrepareError> {
-        self.prepare_selection(&snapshot.scope, selected, Some(snapshot))
+        self.prepare_selection(&snapshot.scope, selected, Some(snapshot), None)
     }
 
     /// Inspect exactly which instances a configured selection would change.
@@ -1045,6 +1058,23 @@ impl Kernel {
     /// Prepare the exact selection from a preview if its scope, registrations,
     /// and observed component availability are still current.
     pub fn prepare_preview(&self, preview: AssemblyPreview) -> Result<Prepared, PrepareError> {
+        self.prepare_preview_selection(preview, None)
+    }
+
+    /// Prepare an inspected change with one-shot host cancellation.
+    pub fn prepare_preview_cancellable(
+        &self,
+        preview: AssemblyPreview,
+        cancellation: &PreparationCancellation,
+    ) -> Result<Prepared, PrepareError> {
+        self.prepare_preview_selection(preview, Some(cancellation.begin()?))
+    }
+
+    fn prepare_preview_selection(
+        &self,
+        preview: AssemblyPreview,
+        cancellation: Option<PreparationAttempt>,
+    ) -> Result<Prepared, PrepareError> {
         let AssemblyPreview {
             scope: name,
             base_revision,
@@ -1086,7 +1116,7 @@ impl Kernel {
             };
             self.reserve_preparation(&mut state, &name, &selection, Some(availability))?
         };
-        self.prepare_plan(&name, selection, preparation)
+        self.prepare_plan(&name, selection, preparation, cancellation)
     }
 
     fn prepare_selection(
@@ -1094,6 +1124,7 @@ impl Kernel {
         scope: &str,
         selected: &[ComponentSelection<'_>],
         snapshot: Option<&RegistrySnapshot>,
+        cancellation: Option<PreparationAttempt>,
     ) -> Result<Prepared, PrepareError> {
         let selection = Self::resolve_selection(&self.registered_components(), selected)?;
         let preparation = {
@@ -1108,7 +1139,7 @@ impl Kernel {
             }
             self.reserve_preparation(&mut state, scope, &selection, None)?
         };
-        self.prepare_plan(scope, selection, preparation)
+        self.prepare_plan(scope, selection, preparation, cancellation)
     }
 
     fn reserve_preparation(
@@ -1267,7 +1298,7 @@ impl Kernel {
         drop(wakes);
         drop(registered);
         let prepared = self
-            .prepare_plan(scope, target, preparation)
+            .prepare_plan(scope, target, preparation, None)
             .map_err(ReconcileError::Prepare)?;
         let revision = self.commit(prepared).map_err(ReconcileError::Commit)?;
         Ok(ReconcileReport {
@@ -1288,6 +1319,7 @@ impl Kernel {
         scope: &str,
         selection: ResolvedSelection,
         mut preparation: Preparation,
+        cancellation: Option<PreparationAttempt>,
     ) -> Result<Prepared, PrepareError> {
         let ResolvedSelection {
             plan,
@@ -1300,7 +1332,7 @@ impl Kernel {
             .checked_add(1)
             .ok_or(PrepareError::RevisionExhausted)?;
         let event_scope: Arc<str> = Arc::from(scope);
-        preparation.check_current()?;
+        preparation.check_current(cancellation.as_ref())?;
         let requested = plan.startup_order().len() - preparation.resources.len();
         let local = preparation
             .instance_quota
@@ -1339,7 +1371,7 @@ impl Kernel {
             if preparation.resources.contains(id) {
                 continue;
             }
-            preparation.continue_starting(&mut tasks)?;
+            preparation.continue_starting(&mut tasks, cancellation.as_ref())?;
             let manifest = Arc::new(catalog.manifest(id).expect("registered component").clone());
             let mut component = Started::new(manifest.clone());
             let events = ComponentEvents {
@@ -1366,6 +1398,7 @@ impl Kernel {
                         events: &events,
                         task_pool: &preparation.task_pool,
                         pending_tasks: &mut tasks,
+                        preparation: cancellation.as_ref(),
                     },
                     configuration,
                 )
@@ -1387,6 +1420,12 @@ impl Kernel {
                 instances.take_one(),
             );
             if let Err(reason) = result {
+                if cancellation
+                    .as_ref()
+                    .is_some_and(PreparationAttempt::is_cancelled)
+                {
+                    return Err(preparation.interrupt(&mut tasks, PrepareError::Cancelled));
+                }
                 drop(tasks);
                 return Err(PrepareError::Component {
                     id,
@@ -1396,7 +1435,7 @@ impl Kernel {
             }
         }
 
-        preparation.continue_starting(&mut tasks)?;
+        preparation.continue_starting(&mut tasks, cancellation.as_ref())?;
         if let Err((id, error)) = tasks.park(&preparation.resources, &plan) {
             drop(tasks);
             return Err(PrepareError::Component {
@@ -1405,7 +1444,7 @@ impl Kernel {
                 cleanup: preparation.resources.finish(),
             });
         }
-        preparation.continue_starting(&mut tasks)?;
+        preparation.continue_starting(&mut tasks, cancellation.as_ref())?;
         let Preparation {
             base_revision,
             availability,
@@ -1430,6 +1469,7 @@ impl Kernel {
                 gate: Gate::default(),
             }),
             _permit: permit,
+            cancellation,
         })
     }
 
@@ -1452,6 +1492,13 @@ impl Kernel {
             .is_some_and(|candidate| Arc::ptr_eq(&self.identity, &candidate))
         {
             return Err(CommitError::ForeignKernel);
+        }
+        if prepared
+            .cancellation
+            .as_ref()
+            .is_some_and(PreparationAttempt::is_cancelled)
+        {
+            return Err(prepared.discard_cancelled());
         }
         let mut wakes = WakeBatch::default();
         let mut state = self.state.lock().expect("kernel state");
@@ -1484,6 +1531,14 @@ impl Kernel {
             if pending >= limit {
                 return Err(CommitError::RetirementBacklog { pending, limit });
             }
+        }
+        if prepared
+            .cancellation
+            .as_ref()
+            .is_some_and(|attempt| !attempt.claim_publication())
+        {
+            drop(state);
+            return Err(prepared.discard_cancelled());
         }
         let scope = generation.scope.clone();
         let revision = generation.revision;
@@ -1910,6 +1965,23 @@ pub struct Prepared {
     generation: Arc<Generation>,
     // Drop the private resources before returning the capacity reservation.
     _permit: PreparationPermit,
+    cancellation: Option<PreparationAttempt>,
+}
+
+impl Prepared {
+    fn discard_cancelled(&mut self) -> CommitError {
+        drop(std::mem::take(&mut self.tasks));
+        let mut resources = self
+            .generation
+            .resources
+            .lock()
+            .expect("assembly resources")
+            .take()
+            .expect("private resources");
+        CommitError::Cancelled {
+            cleanup: resources.finish(),
+        }
+    }
 }
 
 /// A configured target and its expected instance changes relative to a scope revision.
@@ -1975,24 +2047,33 @@ struct Preparation {
 }
 
 impl Preparation {
-    fn continue_starting(&mut self, tasks: &mut PendingTasks) -> Result<(), PrepareError> {
-        let Err(cause) = self.check_current() else {
-            return Ok(());
-        };
+    fn continue_starting(
+        &mut self,
+        tasks: &mut PendingTasks,
+        cancellation: Option<&PreparationAttempt>,
+    ) -> Result<(), PrepareError> {
+        self.check_current(cancellation)
+            .map_err(|cause| self.interrupt(tasks, cause))
+    }
+
+    fn interrupt(&mut self, tasks: &mut PendingTasks, cause: PrepareError) -> PrepareError {
         // Stop private workers before releasing dependencies and reservations.
         drop(std::mem::take(tasks));
         let cleanup = self.resources.finish();
         if cleanup.is_empty() {
-            Err(cause)
+            cause
         } else {
-            Err(PrepareError::Interrupted {
+            PrepareError::Interrupted {
                 cause: Box::new(cause),
                 cleanup,
-            })
+            }
         }
     }
 
-    fn check_current(&self) -> Result<(), PrepareError> {
+    fn check_current(&self, cancellation: Option<&PreparationAttempt>) -> Result<(), PrepareError> {
+        if cancellation.is_some_and(PreparationAttempt::is_cancelled) {
+            return Err(PrepareError::Cancelled);
+        }
         let permit = &self.permit;
         let state = permit.state.upgrade().expect("owning kernel");
         let state = state.lock().expect("kernel state");
@@ -2433,6 +2514,8 @@ impl Error for OpenScopeError {}
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrepareError {
     Plan(AssemblyError),
+    Cancelled,
+    CancellationAlreadyUsed,
     StaleRegistry,
     Stale {
         expected: u64,
@@ -2489,6 +2572,10 @@ impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Plan(error) => error.fmt(f),
+            Self::Cancelled => f.write_str("the assembly preparation was cancelled"),
+            Self::CancellationAlreadyUsed => {
+                f.write_str("the cancellation control already belongs to a preparation")
+            }
             Self::StaleRegistry => StaleRegistry.fmt(f),
             Self::Stale { expected, current } => {
                 write!(
@@ -2595,6 +2682,7 @@ impl Error for PrepareError {
 #[derive(Debug, Eq, PartialEq)]
 pub enum CommitError {
     ForeignKernel,
+    Cancelled { cleanup: Vec<CleanupFailure> },
     ScopeClosing(String),
     Stale { expected: u64, current: u64 },
     Unavailable(&'static str),
@@ -2606,6 +2694,11 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ForeignKernel => f.write_str("the assembly was prepared by a different kernel"),
+            Self::Cancelled { cleanup } => write!(
+                f,
+                "the assembly was cancelled before publication ({} cleanup failures)",
+                cleanup.len()
+            ),
             Self::ScopeClosing(scope) => write!(f, "scope {scope} is closing"),
             Self::Stale { expected, current } => write!(
                 f,

@@ -8,6 +8,7 @@ mod configuration;
 mod event;
 mod exclusive;
 mod message;
+mod preparation_cancellation;
 mod quota;
 mod registry;
 mod resource;
@@ -28,6 +29,7 @@ pub use message::{
     ComponentEvents, LifecycleSubscription, Message, MessageBatch, MessageError,
     MessageSubscription, Topic, TopicContract, TopicId,
 };
+pub use preparation_cancellation::PreparationCancellation;
 pub use quota::ScopeLimits;
 pub use registry::{
     ComponentInstance, ComponentState, RegisteredService, RegistrySnapshot, ScopePhase,

@@ -5,9 +5,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use crate::assembly::DependencyRoutes;
 use crate::configuration::ImportRoute;
+use crate::preparation_cancellation::PreparationAttempt;
 use crate::runtime::{Admission, Generation, State};
 use crate::task::{PendingTasks, TaskOwner, TaskPool};
 use crate::{ComponentEvents, Manifest, Service, ServiceId, ServiceKey, TaskContext};
@@ -114,9 +116,22 @@ pub struct StartContext<'a> {
     pub(crate) events: &'a ComponentEvents,
     pub(crate) task_pool: &'a Arc<TaskPool>,
     pub(crate) pending_tasks: &'a mut PendingTasks,
+    pub(crate) preparation: Option<&'a PreparationAttempt>,
 }
 
 impl StartContext<'_> {
+    /// Whether the host requested cancellation of this preparation.
+    pub fn preparation_cancelled(&self) -> bool {
+        self.preparation
+            .is_some_and(PreparationAttempt::is_cancelled)
+    }
+
+    /// Wait for a cancellation request, returning false when the wait budget
+    /// expires or the host prepared this assembly without cancellation control.
+    pub fn wait_for_preparation_cancellation(&self, budget: Duration) -> bool {
+        self.preparation.is_some_and(|attempt| attempt.wait(budget))
+    }
+
     /// Obtain this instance's declared event access. The handle can be passed
     /// to the service or its owned tasks and becomes usable on commit.
     pub fn events(&self) -> ComponentEvents {

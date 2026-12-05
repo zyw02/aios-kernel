@@ -6,7 +6,7 @@ CONSTANTS Clients, Candidates, MaxRevision, NoticeCapacity, RetirementLimit, Sta
 VARIABLES active, candidates, handles, calls, tasks, retiring, cleaned, notices, commitBases
 
 vars == <<active, candidates, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
-Idle == [phase |-> "idle", base |-> 0, started |-> 0]
+Idle == [phase |-> "idle", base |-> 0, started |-> 0, cancelled |-> FALSE]
 Revisions == 0..MaxRevision
 
 Init ==
@@ -24,11 +24,12 @@ Prepare(candidate) ==
     /\ active < MaxRevision
     /\ candidates[candidate].phase = "idle"
     /\ candidates' = [candidates EXCEPT ![candidate] =
-        [phase |-> "preparing", base |-> active, started |-> 0]]
+        [phase |-> "preparing", base |-> active, started |-> 0, cancelled |-> FALSE]]
     /\ UNCHANGED <<active, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
 
 StartStage(candidate) ==
     /\ candidates[candidate].phase = "preparing"
+    /\ ~candidates[candidate].cancelled
     /\ candidates[candidate].base = active
     /\ candidates[candidate].started < StartupStages
     /\ candidates' = [candidates EXCEPT ![candidate].started = @ + 1]
@@ -36,20 +37,29 @@ StartStage(candidate) ==
 
 Ready(candidate) ==
     /\ candidates[candidate].phase = "preparing"
+    /\ ~candidates[candidate].cancelled
     /\ candidates[candidate].base = active
     /\ candidates[candidate].started = StartupStages
     /\ candidates' = [candidates EXCEPT ![candidate].phase = "ready"]
     /\ UNCHANGED <<active, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
 
+Cancel(candidate) ==
+    /\ candidates[candidate].phase \in {"preparing", "ready"}
+    /\ ~candidates[candidate].cancelled
+    /\ candidates' = [candidates EXCEPT ![candidate].cancelled = TRUE]
+    /\ UNCHANGED <<active, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
+
 Reject(candidate) ==
     /\ (candidates[candidate].phase = "preparing"
         \/ (candidates[candidate].phase = "ready"
-            /\ (candidates[candidate].base # active \/ Cardinality(retiring) = RetirementLimit)))
+            /\ (candidates[candidate].cancelled \/ candidates[candidate].base # active
+                \/ Cardinality(retiring) = RetirementLimit)))
     /\ candidates' = [candidates EXCEPT ![candidate] = Idle]
     /\ UNCHANGED <<active, handles, calls, tasks, retiring, cleaned, notices, commitBases>>
 
 Commit(candidate) ==
     /\ candidates[candidate].phase = "ready"
+    /\ ~candidates[candidate].cancelled
     /\ candidates[candidate].base = active
     /\ active < MaxRevision
     /\ Cardinality(retiring) < RetirementLimit
@@ -97,7 +107,7 @@ Reap(revision) ==
 Next ==
     \/ \E candidate \in Candidates :
         Prepare(candidate) \/ StartStage(candidate) \/ Ready(candidate)
-        \/ Reject(candidate) \/ Commit(candidate)
+        \/ Cancel(candidate) \/ Reject(candidate) \/ Commit(candidate)
     \/ \E client \in Clients : FindService(client) \/ AdmitCall(client) \/ FinishCall(client) \/ StartTask(client) \/ FinishTask(client)
     \/ \E revision \in 1..MaxRevision : Reap(revision)
     \/ UNCHANGED vars
@@ -107,7 +117,8 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ active \in Revisions
     /\ candidates \in [Candidates -> [phase : {"idle", "preparing", "ready"},
-                                      base : Revisions, started : 0..StartupStages]]
+                                      base : Revisions, started : 0..StartupStages,
+                                      cancelled : BOOLEAN]]
     /\ handles \in [Clients -> Revisions]
     /\ calls \in [Clients -> Revisions]
     /\ tasks \in [Clients -> Revisions]
@@ -147,6 +158,13 @@ StartupUsesCurrent ==
         /\ (candidates'[candidate].phase = "ready" /\ candidates[candidate].phase # "ready") =>
             /\ candidates[candidate].base = active
             /\ candidates[candidate].started = StartupStages
+    ]_vars
+
+CancelledCandidateCannotAdvance ==
+    [] [ \A candidate \in Candidates :
+        candidates[candidate].cancelled =>
+            \/ candidates'[candidate] = candidates[candidate]
+            \/ (candidates'[candidate] = Idle /\ active' = active)
     ]_vars
 
 =============================================================================
